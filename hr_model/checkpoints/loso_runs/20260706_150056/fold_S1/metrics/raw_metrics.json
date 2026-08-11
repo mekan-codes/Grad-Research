@@ -1,0 +1,8 @@
+{
+  "mae": 58.13105301000178,
+  "rmse": 59.09529288113076,
+  "bias": -58.13105301000178,
+  "mean_error": -58.13105301000178,
+  "n": 32,
+  "checkpoint_path": "C:\\Users\\user\\Desktop\\Grad Research\\hr_model\\checkpoints\\loso_runs\\20260706_150056\\fold_S1\\checkpoints\\raw\\best_model.pth"
+}

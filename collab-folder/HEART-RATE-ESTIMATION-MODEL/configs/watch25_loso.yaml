@@ -1,0 +1,47 @@
+inherits: configs/loso.yaml
+
+project:
+  name: watch25_tinyppg_hr_pipeline
+  output_dir: runs/watch25_loso
+
+data:
+  dataset: ppg_dalia
+  prepared_dir: preprocessing/collector_prepared
+  data_dir: preprocessing/collector_prepared
+  sampling_rate_hz: 25
+  target_hz: 25
+  window_sec: 30
+  step_sec: 15
+  train_subjects: []
+  val_subjects: []
+  test_subjects: []
+
+preprocessing:
+  normalize: zscore
+  detrend: true
+  bandpass:
+    enabled: true
+    low_hz: 0.5
+    high_hz: 5.0
+    order: 3
+
+cropper:
+  mode: longest_clean
+  min_clean_samples: 200
+  min_output_samples: 200
+  min_clean_fraction: 0.3
+  empty_policy: abstain
+  mask_fill_value: 0.0
+
+training:
+  batch_size: 16
+  num_workers: 0
+  hr_checkpoint_dir: models/hr/watch25_raw
+
+evaluation:
+  batch_size: 16
+
+paths:
+  output_dir: runs/watch25_loso
+  checkpoint_dir: runs/watch25_loso/checkpoints
+  log_dir: runs/watch25_loso/logs

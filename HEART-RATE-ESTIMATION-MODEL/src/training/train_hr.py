@@ -61,7 +61,9 @@ def train_hr_estimator(config: dict[str, Any], resume: str | bool | None = None,
         _log(logger, f"Resumed baseline HR estimator from {resume_path} at epoch {start_epoch}")
 
     epochs = int(training_cfg.get("max_epochs", training_cfg.get("epochs", 1)))
+    log_every_batches = int(training_cfg.get("log_every_batches", 5))
     for epoch in range(start_epoch, epochs + 1):
+        _log(logger, f"[raw_hr] starting epoch {epoch:03d}/{epochs:03d}")
         train_metrics = _run_epoch(
             model,
             loaders["train"],
@@ -71,6 +73,11 @@ def train_hr_estimator(config: dict[str, Any], resume: str | bool | None = None,
             scaler=scaler,
             amp_enabled=amp_enabled,
             max_batches=training_cfg.get("max_train_batches"),
+            phase="train",
+            epoch=epoch,
+            total_epochs=epochs,
+            logger=logger,
+            log_every_batches=log_every_batches,
         )
         val_metrics = _run_epoch(
             model,
@@ -81,6 +88,11 @@ def train_hr_estimator(config: dict[str, Any], resume: str | bool | None = None,
             scaler=None,
             amp_enabled=False,
             max_batches=training_cfg.get("max_val_batches"),
+            phase="val",
+            epoch=epoch,
+            total_epochs=epochs,
+            logger=logger,
+            log_every_batches=log_every_batches,
         )
         row = {"epoch": epoch, "train": train_metrics, "val": val_metrics}
         history.append(row)
@@ -126,7 +138,7 @@ def train_hr_estimator(config: dict[str, Any], resume: str | bool | None = None,
 def build_train_val_datasets(config: dict[str, Any]) -> tuple[Dataset, Dataset]:
     data_cfg = config.get("data", {})
     dataset_name = str(data_cfg.get("dataset", "synthetic")).lower()
-    fs = float(data_cfg.get("sampling_rate_hz", 64.0))
+    fs = float(data_cfg.get("sampling_rate_hz", 25.0))
     window_sec = float(data_cfg.get("window_sec", 30.0))
     seed = int(config.get("seed", 42))
 
@@ -261,6 +273,11 @@ def _run_epoch(
     scaler: torch.cuda.amp.GradScaler | None,
     amp_enabled: bool,
     max_batches: int | None,
+    phase: str = "train",
+    epoch: int | None = None,
+    total_epochs: int | None = None,
+    logger: Any = None,
+    log_every_batches: int = 0,
 ) -> dict[str, float]:
     if optimizer is None:
         model.eval()
@@ -270,8 +287,9 @@ def _run_epoch(
     sums: dict[str, float] = {}
     total_loss = 0.0
     total_items = 0
-    for batch_idx, batch in enumerate(loader):
-        if max_batches is not None and batch_idx >= int(max_batches):
+    total_batches = _planned_batch_count(loader, max_batches)
+    for batch_idx, batch in enumerate(loader, start=1):
+        if max_batches is not None and batch_idx > int(max_batches):
             break
         ppg = batch["padded_ppg"].to(device)
         mask = batch["valid_mask"].to(device)
@@ -293,6 +311,15 @@ def _run_epoch(
         total_loss += float(loss.detach().cpu()) * batch_size
         total_items += batch_size
         merge_metric_sums(sums, regression_metrics(predicted, target), batch_size)
+        if _should_log_batch(batch_idx, total_batches, log_every_batches):
+            running = finalize_metric_sums(sums)
+            _log(
+                logger,
+                f"[raw_hr] epoch {_epoch_text(epoch, total_epochs)} {phase} "
+                f"batch {batch_idx}/{total_batches} "
+                f"loss {total_loss / max(1, total_items):.4f} "
+                f"mae {_format_metric(running.get('mae'))}",
+            )
 
     metrics = finalize_metric_sums(sums)
     metrics["loss"] = total_loss / max(1, total_items)
@@ -317,7 +344,42 @@ def _log(logger: Any, message: str) -> None:
     if logger is not None:
         logger.info(message)
     else:
-        print(message)
+        print(message, flush=True)
+
+
+def _planned_batch_count(loader: DataLoader, max_batches: int | None) -> int:
+    try:
+        available = len(loader)
+    except TypeError:
+        available = 0
+    if max_batches is None:
+        return int(available)
+    if available:
+        return min(int(available), int(max_batches))
+    return int(max_batches)
+
+
+def _should_log_batch(batch_idx: int, total_batches: int, log_every_batches: int) -> bool:
+    every = max(0, int(log_every_batches))
+    if every <= 0:
+        return False
+    return batch_idx == 1 or batch_idx % every == 0 or (total_batches > 0 and batch_idx == total_batches)
+
+
+def _epoch_text(epoch: int | None, total_epochs: int | None) -> str:
+    if epoch is None or total_epochs is None:
+        return "???/???"
+    return f"{epoch:03d}/{total_epochs:03d}"
+
+
+def _format_metric(value: Any) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "n/a"
+    if torch.isfinite(torch.tensor(number)):
+        return f"{number:.2f}"
+    return "n/a"
 
 
 def make_grad_scaler(amp_enabled: bool):

@@ -1,0 +1,147 @@
+[
+  {
+    "epoch": 1,
+    "train": {
+      "loss": 0.48898363389919713,
+      "accuracy": 0.7582833117723157,
+      "precision": 0.7548669121906918,
+      "recall": 0.8679018171318604,
+      "f1": 0.8074476084543725,
+      "iou": 0.6770751659873547,
+      "clean_wrongly_cut_rate": 0.39556897411261843,
+      "artifact_wrongly_kept_rate": 0.1320981828681396,
+      "artifact_percent_true": 58.394437257438554,
+      "artifact_percent_predicted": 67.13850797757654,
+      "batches": 97.0
+    },
+    "val": {
+      "loss": 0.355150583115491,
+      "accuracy": 0.8465193798449613,
+      "precision": 0.8419832800130771,
+      "recall": 0.9200604761540229,
+      "f1": 0.8792920548212457,
+      "iou": 0.7845862596084276,
+      "clean_wrongly_cut_rate": 0.26734423768322074,
+      "artifact_wrongly_kept_rate": 0.07993952384597719,
+      "artifact_percent_true": 60.75813953488372,
+      "artifact_percent_predicted": 66.3922480620155,
+      "batches": 11.0
+    }
+  },
+  {
+    "epoch": 2,
+    "train": {
+      "loss": 0.35742942543373896,
+      "accuracy": 0.8460543337645536,
+      "precision": 0.8439263534529321,
+      "recall": 0.9034513468427454,
+      "f1": 0.872674980954745,
+      "iou": 0.7741112511579171,
+      "clean_wrongly_cut_rate": 0.23450379495726204,
+      "artifact_wrongly_kept_rate": 0.09654865315725461,
+      "artifact_percent_true": 58.394437257438554,
+      "artifact_percent_predicted": 62.51319534282018,
+      "batches": 97.0
+    },
+    "val": {
+      "loss": 0.2843777699904008,
+      "accuracy": 0.8835891472868217,
+      "precision": 0.8881034926312953,
+      "recall": 0.9249406721273827,
+      "f1": 0.9061478560312987,
+      "iou": 0.8284006764786543,
+      "clean_wrongly_cut_rate": 0.18043538382521435,
+      "artifact_wrongly_kept_rate": 0.07505932787261732,
+      "artifact_percent_true": 60.75813953488372,
+      "artifact_percent_predicted": 63.278294573643414,
+      "batches": 11.0
+    }
+  },
+  {
+    "epoch": 3,
+    "train": {
+      "loss": 0.33625083024968805,
+      "accuracy": 0.8554407072013799,
+      "precision": 0.8555222922380165,
+      "recall": 0.9053329463795824,
+      "f1": 0.8797231033407638,
+      "iou": 0.7852729141912818,
+      "clean_wrongly_cut_rate": 0.21458428557066353,
+      "artifact_wrongly_kept_rate": 0.09466705362041757,
+      "artifact_percent_true": 58.394437257438554,
+      "artifact_percent_predicted": 61.79430789133247,
+      "batches": 97.0
+    },
+    "val": {
+      "loss": 0.2799835882403634,
+      "accuracy": 0.8832248062015504,
+      "precision": 0.8882198567644461,
+      "recall": 0.9240985990966853,
+      "f1": 0.9058040794887507,
+      "iou": 0.8278262260980879,
+      "clean_wrongly_cut_rate": 0.18006005294140887,
+      "artifact_wrongly_kept_rate": 0.07590140090331471,
+      "artifact_percent_true": 60.75813953488372,
+      "artifact_percent_predicted": 63.21240310077519,
+      "batches": 11.0
+    }
+  },
+  {
+    "epoch": 4,
+    "train": {
+      "loss": 0.32441331784135286,
+      "accuracy": 0.8597671410090556,
+      "precision": 0.8599037567602167,
+      "recall": 0.9077425457864503,
+      "f1": 0.8831758074771795,
+      "iou": 0.7907921527757674,
+      "clean_wrongly_cut_rate": 0.20756752723010097,
+      "artifact_wrongly_kept_rate": 0.09225745421354974,
+      "artifact_percent_true": 58.394437257438554,
+      "artifact_percent_predicted": 61.64307891332471,
+      "batches": 97.0
+    },
+    "val": {
+      "loss": 0.2838802391832525,
+      "accuracy": 0.8826317829457364,
+      "precision": 0.8972828647714779,
+      "recall": 0.9111293985557172,
+      "f1": 0.9041531220424713,
+      "iou": 0.8250724989312906,
+      "clean_wrongly_cut_rate": 0.1614910513215598,
+      "artifact_wrongly_kept_rate": 0.08887060144428284,
+      "artifact_percent_true": 60.75813953488372,
+      "artifact_percent_predicted": 61.695736434108525,
+      "batches": 11.0
+    }
+  },
+  {
+    "epoch": 5,
+    "train": {
+      "loss": 0.3008401768723714,
+      "accuracy": 0.8723557567917206,
+      "precision": 0.8707841073303236,
+      "recall": 0.91756851259852,
+      "f1": 0.8935643555456155,
+      "iou": 0.8076062625280459,
+      "clean_wrongly_cut_rate": 0.19110146522766117,
+      "artifact_wrongly_kept_rate": 0.08243148740148003,
+      "artifact_percent_true": 58.394437257438554,
+      "artifact_percent_predicted": 61.53178094006037,
+      "batches": 97.0
+    },
+    "val": {
+      "loss": 0.2612997903065248,
+      "accuracy": 0.8893682170542636,
+      "precision": 0.9068988060857257,
+      "recall": 0.9114866416596494,
+      "f1": 0.9091869362561843,
+      "iou": 0.8334947265260407,
+      "clean_wrongly_cut_rate": 0.1448777211489076,
+      "artifact_wrongly_kept_rate": 0.08851335834035061,
+      "artifact_percent_true": 60.75813953488372,
+      "artifact_percent_predicted": 61.06550387596899,
+      "batches": 11.0
+    }
+  }
+]

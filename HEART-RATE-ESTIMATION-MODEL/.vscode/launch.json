@@ -1,0 +1,36 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "1. Run LOSO Raw vs TinyPPG",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/scripts/run_loso_experiment.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "args": [
+        "--config",
+        "configs/watch25_loso.yaml",
+        "--subjects",
+        "auto",
+        "--folds",
+        "auto",
+        "--output-dir",
+        "runs/watch25_loso"
+      ]
+    },
+    {
+      "name": "2. Run Tests",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/.venv/Scripts/python.exe",
+      "args": [
+        "-q"
+      ]
+    }
+  ]
+}

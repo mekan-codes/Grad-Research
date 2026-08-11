@@ -1,0 +1,53 @@
+{
+  "mae_improvement_raw_minus_tinyppg": 0.061940938234329224,
+  "rmse_improvement_raw_minus_tinyppg": 0.06521722499174132,
+  "bias_delta_raw_minus_tinyppg": -0.061940938234329224,
+  "mae_improvement_raw_all_minus_tinyppg": 9.792553344741464,
+  "rmse_improvement_raw_all_minus_tinyppg": 10.708410436619879,
+  "raw_metrics_on_accepted_windows": {
+    "mae": 48.400440603494644,
+    "rmse": 48.45209966950262,
+    "bias": -48.400440603494644,
+    "mean_error": -48.400440603494644,
+    "n": 2
+  },
+  "raw_metrics_on_rejected_windows": {
+    "mae": 58.77976050376892,
+    "rmse": 59.73745463214994,
+    "bias": -58.77976050376892,
+    "mean_error": -58.77976050376892,
+    "n": 30
+  },
+  "mean_percent_signal_removed": 81.9791666875,
+  "mean_artifact_percent": 80.35416666666666,
+  "too_short_window_rate": 93.75,
+  "all_noisy_window_rate": 0.0,
+  "all_clean_window_rate": 0.0,
+  "rejection_rate": 93.75,
+  "abstain_rate": 93.75,
+  "accepted_windows": 2,
+  "rejected_windows": 30,
+  "test_windows": 32,
+  "tinyppg_trainable_parameters": 0,
+  "tinyppg_frozen": true,
+  "fold": "S1",
+  "test_subject": "S1",
+  "train_subjects": [
+    "S2",
+    "S3",
+    "S4",
+    "S5",
+    "S6",
+    "S7",
+    "S8",
+    "S9",
+    "S10",
+    "S11",
+    "S12",
+    "S13",
+    "S14",
+    "S15"
+  ],
+  "raw_checkpoint": "C:\\Users\\user\\Desktop\\Grad Research\\hr_model\\checkpoints\\loso_runs\\20260706_150056\\fold_S1\\checkpoints\\raw\\best_model.pth",
+  "tinyppg_checkpoint": "C:\\Users\\user\\Desktop\\Grad Research\\hr_model\\checkpoints\\loso_runs\\20260706_150056\\fold_S1\\checkpoints\\tinyppg_cropped\\best_framework.pth"
+}

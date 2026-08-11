@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from src.data_loader import load_ppg_csv
+from src.data.loader import load_ppg_csv
 from src.data.preprocessing import PreprocessConfig, config_from_mapping, preprocess_ppg_window
 from src.data.windowing import median_label_for_range, sliding_window_ranges
 
@@ -147,7 +147,7 @@ class SyntheticPPGWindowDataset(Dataset):
     def __init__(
         self,
         num_samples: int = 32,
-        sampling_rate_hz: float = 64.0,
+        sampling_rate_hz: float = 25.0,
         window_sec: float = 30.0,
         seed: int = 42,
     ) -> None:

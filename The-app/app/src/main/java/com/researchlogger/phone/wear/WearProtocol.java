@@ -1,0 +1,18 @@
+package com.researchlogger.phone.wear;
+
+public final class WearProtocol {
+    private static final String PREFIX = "/researchlogger";
+
+    public static final String START_SESSION = PREFIX + "/start_session";
+    public static final String STOP_SESSION = PREFIX + "/stop_session";
+    public static final String WATCH_STATUS_COMMAND = PREFIX + "/watch_status_command";
+    public static final String WATCH_STATUS = PREFIX + "/watch_status";
+    public static final String WATCH_STARTED = PREFIX + "/watch_started";
+    public static final String WATCH_PPG_BATCH = PREFIX + "/watch_ppg_batch";
+    public static final String WATCH_IMU_BATCH = PREFIX + "/watch_imu_batch";
+    public static final String WATCH_ERROR = PREFIX + "/watch_error";
+    public static final String WATCH_DONE = PREFIX + "/watch_done";
+
+    private WearProtocol() {
+    }
+}

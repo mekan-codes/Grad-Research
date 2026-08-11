@@ -20,7 +20,8 @@ def test_workspace_and_smoke_configs_load() -> None:
     workspace = load_config("configs/train_workspace.yaml")
     smoke = load_config("configs/smoke_test.yaml")
 
-    assert workspace["data"]["window_seconds_options"] == [30, 25, 20]
+    assert workspace["data"]["sampling_rate_hz"] == 25
+    assert workspace["data"]["window_seconds_options"] == [30]
     assert workspace["tinyppg"]["artifact_output_mode"] in {
         "artifact_probability",
         "clean_probability",

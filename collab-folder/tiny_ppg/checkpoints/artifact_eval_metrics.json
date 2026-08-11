@@ -1,0 +1,136 @@
+{
+  "tinyppg_dir": "C:\\Users\\user\\Desktop\\Grad Research\\collab-folder\\Tiny-PPG-master",
+  "checkpoint": "C:\\Users\\user\\Desktop\\Grad Research\\collab-folder\\tiny_ppg\\checkpoints\\best_tinyppg_artifact_detector.pth",
+  "split": "val",
+  "selected_threshold": 0.5,
+  "safe_threshold_found": true,
+  "max_clean_wrongly_cut_rate": 0.15,
+  "target_length": 750,
+  "metrics": {
+    "loss": 0.2612997903065248,
+    "accuracy": 0.8893682170542636,
+    "precision": 0.9068988060857257,
+    "recall": 0.9114866416596494,
+    "f1": 0.9091869362561843,
+    "iou": 0.8334947265260407,
+    "clean_wrongly_cut_rate": 0.1448777211489076,
+    "artifact_wrongly_kept_rate": 0.08851335834035061,
+    "artifact_percent_true": 60.75813953488372,
+    "artifact_percent_predicted": 61.06550387596899,
+    "batches": 11.0
+  },
+  "thresholds": [
+    {
+      "threshold": 0.3,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.8886589147286822,
+        "precision": 0.869909162352071,
+        "recall": 0.9603651534869478,
+        "f1": 0.9129018956253866,
+        "iou": 0.8397603601291913,
+        "clean_wrongly_cut_rate": 0.22236379439769272,
+        "artifact_wrongly_kept_rate": 0.03963484651305213,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 67.07596899224806,
+        "batches": 11.0
+      }
+    },
+    {
+      "threshold": 0.5,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.8893682170542636,
+        "precision": 0.9068988060857257,
+        "recall": 0.9114866416596494,
+        "f1": 0.9091869362561843,
+        "iou": 0.8334947265260407,
+        "clean_wrongly_cut_rate": 0.1448777211489076,
+        "artifact_wrongly_kept_rate": 0.08851335834035061,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 61.06550387596899,
+        "batches": 11.0
+      }
+    },
+    {
+      "threshold": 0.7,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.863984496124031,
+        "precision": 0.9426914288209353,
+        "recall": 0.8263734721477966,
+        "f1": 0.8807084338987661,
+        "iou": 0.7868445189545104,
+        "clean_wrongly_cut_rate": 0.07778238710442101,
+        "artifact_wrongly_kept_rate": 0.17362652785220342,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 53.26124031007752,
+        "batches": 11.0
+      }
+    },
+    {
+      "threshold": 0.9,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.7377248062015503,
+        "precision": 0.9761724053149754,
+        "recall": 0.5825486743729108,
+        "f1": 0.7296596525011686,
+        "iou": 0.5743812309337359,
+        "clean_wrongly_cut_rate": 0.02201611947374659,
+        "artifact_wrongly_kept_rate": 0.41745132562708925,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 36.25852713178295,
+        "batches": 11.0
+      }
+    },
+    {
+      "threshold": 0.95,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.6328875968992248,
+        "precision": 0.9818419049690116,
+        "recall": 0.40323815356349996,
+        "f1": 0.5716869785425193,
+        "iou": 0.4002532847870825,
+        "clean_wrongly_cut_rate": 0.011546363241278496,
+        "artifact_wrongly_kept_rate": 0.5967618464365,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 24.9531007751938,
+        "batches": 11.0
+      }
+    },
+    {
+      "threshold": 0.98,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.5057635658914729,
+        "precision": 0.9889316167864906,
+        "recall": 0.18866263492306515,
+        "f1": 0.3168739051006905,
+        "iou": 0.18826510150426196,
+        "clean_wrongly_cut_rate": 0.003269329540515981,
+        "artifact_wrongly_kept_rate": 0.8113373650769349,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 11.59108527131783,
+        "batches": 11.0
+      }
+    },
+    {
+      "threshold": 0.995,
+      "metrics": {
+        "loss": 0.2612997903065248,
+        "accuracy": 0.4119922480620155,
+        "precision": 0.9964608729846638,
+        "recall": 0.03233050090586644,
+        "f1": 0.06262898382372932,
+        "iou": 0.032326788880809317,
+        "clean_wrongly_cut_rate": 0.0001777883133815337,
+        "artifact_wrongly_kept_rate": 0.9676694990941336,
+        "artifact_percent_true": 60.75813953488372,
+        "artifact_percent_predicted": 1.9713178294573643,
+        "batches": 11.0
+      }
+    }
+  ]
+}

@@ -1,11 +1,5 @@
 .gradle/
-.kotlin/
 build/
+app/build/
+wear/build/
 local.properties
-captures/
-.externalNativeBuild/
-.cxx/
-*.apk
-*.aab
-*.ap_
-*.keystore

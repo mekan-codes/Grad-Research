@@ -10,7 +10,8 @@ project:
 data:
   dataset: PPG_DaLiA
   prepared_dir: data/input/prepared
-  sampling_rate_hz: 64
+  sampling_rate_hz: 25
+  target_hz: 25
   window_sec: 30
   step_sec: 30
   train_subjects: [S1]
@@ -45,6 +46,6 @@ paths:
 
 tinyppg:
   model_dir: ../Tiny-PPG-master
-  checkpoint_path: ../Tiny-PPG-master/Save_Model/model_parameter-2023-5-31-1.pkl
+  checkpoint_path: ../tiny_ppg/checkpoints/best_tinyppg_artifact_detector.pth
   threshold: 0.5
   require_checkpoint: true

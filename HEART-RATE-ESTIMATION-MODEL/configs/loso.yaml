@@ -16,7 +16,6 @@ data:
 
 training:
   hr_checkpoint_dir: runs/loso/checkpoints/raw
-  framework_checkpoint_dir: runs/loso/checkpoints/tinyppg_cropped
 
 evaluation:
   batch_size: 32

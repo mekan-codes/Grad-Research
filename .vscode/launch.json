@@ -1,0 +1,53 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "1. Preprocess Dataset 25Hz",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/preprocessing/preprocess_dataset.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/HEART-RATE-ESTIMATION-MODEL/.venv/Scripts/python.exe"
+    },
+    {
+      "name": "2. Train TinyPPG 25Hz",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tiny_ppg/train_tinyppg.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/HEART-RATE-ESTIMATION-MODEL/.venv/Scripts/python.exe"
+    },
+    {
+      "name": "3. Evaluate TinyPPG 25Hz",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/tiny_ppg/evaluate_tinyppg.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/HEART-RATE-ESTIMATION-MODEL/.venv/Scripts/python.exe"
+    },
+    {
+      "name": "4. Run LOSO Raw vs TinyPPG",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/hr_model/run_loso_experiment.py",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}",
+      "python": "${workspaceFolder}/HEART-RATE-ESTIMATION-MODEL/.venv/Scripts/python.exe"
+    },
+    {
+      "name": "5. Run Tests",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "pytest",
+      "console": "integratedTerminal",
+      "cwd": "${workspaceFolder}/HEART-RATE-ESTIMATION-MODEL",
+      "python": "${workspaceFolder}/HEART-RATE-ESTIMATION-MODEL/.venv/Scripts/python.exe",
+      "args": [
+        "-q"
+      ]
+    }
+  ]
+}

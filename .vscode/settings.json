@@ -1,0 +1,12 @@
+{
+  "python.defaultInterpreterPath": "${workspaceFolder}\\HEART-RATE-ESTIMATION-MODEL\\.venv\\Scripts\\python.exe",
+  "python.analysis.extraPaths": [
+    "${workspaceFolder}\\HEART-RATE-ESTIMATION-MODEL"
+  ],
+  "python.testing.pytestEnabled": true,
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestArgs": [
+    "HEART-RATE-ESTIMATION-MODEL\\tests"
+  ],
+  "terminal.integrated.cwd": "${workspaceFolder}\\HEART-RATE-ESTIMATION-MODEL"
+}

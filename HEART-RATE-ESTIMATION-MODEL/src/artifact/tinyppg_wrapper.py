@@ -40,19 +40,23 @@ def load_tinyppg(
     if checkpoint is None and require_checkpoint:
         raise FileNotFoundError(
             "Could not find a TinyPPG checkpoint. Set tinyppg.checkpoint_path "
-            "or place model_parameter-*.pkl under Tiny-PPG-master/Save_Model."
+            "or train one with tiny_ppg/train_tinyppg.py."
         )
 
     module = _load_module_from_file(model_file)
     if not hasattr(module, "Model"):
         raise AttributeError(f"TinyPPG module does not define Model: {model_file}")
 
-    model = module.Model()
+    checkpoint_state: Any | None = None
     missing_keys: list[str] = []
     unexpected_keys: list[str] = []
     if checkpoint is not None:
-        state = _torch_load_state(checkpoint, device)
-        state_dict = extract_state_dict(state)
+        checkpoint_state = _torch_load_state(checkpoint, device)
+
+    model_kwargs = extract_model_kwargs(checkpoint_state)
+    model = module.Model(**model_kwargs)
+    if checkpoint_state is not None:
+        state_dict = extract_state_dict(checkpoint_state)
         load_result = model.load_state_dict(state_dict, strict=strict)
         missing_keys = list(getattr(load_result, "missing_keys", []))
         unexpected_keys = list(getattr(load_result, "unexpected_keys", []))
@@ -139,12 +143,12 @@ def find_tinyppg_checkpoint(
         return path.resolve() if path.exists() else None
 
     roots = [
-        model_dir / "Save_Model" if model_dir is not None else None,
-        model_dir,
-        repo_root / "Tiny-PPG-master" / "Save_Model",
+        project_root / "models" / "tinyppg" / "artifact_training",
+        project_root / "models" / "tinyppg" / "smoke_training",
         project_root / "checkpoints" / "tiny_ppg",
+        model_dir,
     ]
-    patterns = ("model_parameter*.pkl", "*.pth", "*.pt", "*.ckpt", "*.pkl")
+    patterns = ("best_tinyppg_artifact_detector.pth", "*.pth", "model_parameter*.pkl", "*.pt", "*.ckpt", "*.pkl")
     for root in roots:
         if root is None or not root.exists():
             continue
@@ -169,6 +173,18 @@ def extract_state_dict(state: Any) -> dict[str, Any]:
         for key, value in state.items()
         if hasattr(value, "shape")
     }
+
+
+def extract_model_kwargs(state: Any) -> dict[str, Any]:
+    if not isinstance(state, dict):
+        return {}
+    kwargs = state.get("model_kwargs")
+    if isinstance(kwargs, dict):
+        return dict(kwargs)
+    metadata = state.get("architecture_metadata")
+    if isinstance(metadata, dict) and "kernel_sizes" in metadata:
+        return {"kernel_sizes": [int(value) for value in metadata["kernel_sizes"]]}
+    return {}
 
 
 def _torch_load_state(path: Path, device: str | torch.device) -> Any:
@@ -217,4 +233,3 @@ def _resolve_against_roots(path: str | Path, project_root: Path, repo_root: Path
         if candidate.exists():
             return candidate
     return project_root / raw
-

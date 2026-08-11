@@ -1,0 +1,6 @@
+1. get the tiny ppg, pretrained weights with source (beware of sampling dates in tiny ppg)
+2. check the tiny ppg outsput, how it cuts, whether it makes sense nad deons't cut the useful data. 
+	3. Train HR model
+
+july 3
+resampling, bandpass filter, normalization, window cropping order

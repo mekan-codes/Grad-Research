@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.utils import write_json
 from src.utils.config import resolve_project_path
+from src.data.resampling import interpolate_to_grid, regular_time_grid
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,6 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hr-tolerance-ms", type=int, default=2000, help="Nearest HR label tolerance.")
     parser.add_argument("--imu-tolerance-ms", type=int, default=250, help="Nearest IMU tolerance.")
     parser.add_argument("--ecg-tolerance-ms", type=int, default=40, help="Nearest ECG tolerance.")
+    parser.add_argument("--target-hz", type=float, default=25.0, help="Regularized output sampling rate.")
     return parser.parse_args()
 
 
@@ -57,6 +59,7 @@ def main() -> int:
         hr_tolerance_ms=int(args.hr_tolerance_ms),
         imu_tolerance_ms=int(args.imu_tolerance_ms),
         ecg_tolerance_ms=int(args.ecg_tolerance_ms),
+        target_hz=float(args.target_hz),
     )
     validate_prepared(prepared, report)
 
@@ -82,6 +85,7 @@ def build_prepared_frame(
     hr_tolerance_ms: int,
     imu_tolerance_ms: int,
     ecg_tolerance_ms: int,
+    target_hz: float = 25.0,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     metadata = read_metadata(session_dir)
     watch_ppg = read_csv(session_dir / "watch_ppg.csv")
@@ -99,6 +103,7 @@ def build_prepared_frame(
             "polar_ecg": int(polar_ecg.shape[0]),
         },
         "warnings": [],
+        "target_hz": float(target_hz),
     }
 
     if watch_ppg.empty:
@@ -106,7 +111,8 @@ def build_prepared_frame(
 
     ppg = watch_ppg.copy()
     ppg["timestamp_unix_ms"] = numeric(ppg.get("timestamp_unix_ms"))
-    ppg["ppg"] = first_numeric_column(ppg, ("ppg_green", "ppg_ir", "ppg_red"))
+    ppg["ppg"], ppg_source = best_ppg_column(ppg, ("ppg_green", "ppg_ir", "ppg_red"))
+    report["ppg_source_column"] = ppg_source
     ppg = ppg[np.isfinite(ppg["timestamp_unix_ms"]) & np.isfinite(ppg["ppg"])].copy()
     if ppg.empty:
         report["warnings"].append("watch_ppg.csv has no finite PPG values.")
@@ -121,6 +127,7 @@ def build_prepared_frame(
             "ppg": ppg["ppg"].astype(float),
         }
     )
+    prepared["timestamp_unix_ms"] = prepared["timestamp_unix_ms"].astype(float)
 
     imu = select_columns(
         watch_imu,
@@ -133,10 +140,10 @@ def build_prepared_frame(
     )
     prepared = nearest_join(prepared, imu, tolerance_ms=imu_tolerance_ms)
 
-    hr = select_columns(polar_hr, {"timestamp_unix_ms": "timestamp_unix_ms", "hr": "hr_bpm"})
+    hr = select_columns(polar_hr, {"timestamp_unix_ms": "timestamp_unix_ms", "hr_bpm": "hr"})
     prepared = nearest_join(prepared, hr, tolerance_ms=hr_tolerance_ms)
 
-    ecg = select_columns(polar_ecg, {"timestamp_unix_ms": "timestamp_unix_ms", "ecg": "ecg_uv"})
+    ecg = select_columns(polar_ecg, {"timestamp_unix_ms": "timestamp_unix_ms", "ecg_uv": "ecg"})
     prepared = nearest_join(prepared, ecg, tolerance_ms=ecg_tolerance_ms)
 
     for column in ("hr", "acc_x", "acc_y", "acc_z", "ecg"):
@@ -144,6 +151,7 @@ def build_prepared_frame(
             prepared[column] = np.nan
 
     prepared = prepared[["time", "ppg", "hr", "acc_x", "acc_y", "acc_z", "ecg"]]
+    prepared = regularize_prepared_frame(prepared, target_hz=target_hz, report=report)
     report["finite_rows"] = {
         "ppg": int(np.isfinite(prepared["ppg"]).sum()),
         "hr": int(np.isfinite(prepared["hr"]).sum()),
@@ -154,12 +162,50 @@ def build_prepared_frame(
     return prepared, report
 
 
+def regularize_prepared_frame(
+    prepared: pd.DataFrame,
+    target_hz: float,
+    report: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    if prepared.empty:
+        return prepared
+    if target_hz <= 0:
+        raise ValueError("target_hz must be positive")
+
+    source_time = pd.to_numeric(prepared["time"], errors="coerce").to_numpy(dtype=float)
+    finite_time = source_time[np.isfinite(source_time)]
+    if finite_time.size == 0:
+        return empty_prepared()
+    duration = float(np.nanmax(finite_time) - np.nanmin(finite_time))
+    target_time = regular_time_grid(duration, target_hz)
+    source_time = source_time - float(np.nanmin(finite_time))
+
+    output = pd.DataFrame({"time": target_time})
+    for column in ("ppg", "hr", "acc_x", "acc_y", "acc_z", "ecg"):
+        if column not in prepared.columns:
+            output[column] = np.nan
+            continue
+        values = pd.to_numeric(prepared[column], errors="coerce").to_numpy(dtype=float)
+        output[column] = interpolate_to_grid(source_time, values, target_time)
+
+    if report is not None:
+        report["regularized"] = {
+            "target_hz": float(target_hz),
+            "input_rows": int(prepared.shape[0]),
+            "output_rows": int(output.shape[0]),
+            "duration_sec": duration,
+        }
+    return output[["time", "ppg", "hr", "acc_x", "acc_y", "acc_z", "ecg"]]
+
+
 def validate_prepared(frame: pd.DataFrame, report: dict[str, Any]) -> None:
     errors: list[str] = []
     if frame.empty:
         errors.append("No prepared rows were produced. The session likely has no watch PPG samples.")
     elif not np.isfinite(frame["ppg"]).any():
         errors.append("No finite PPG values were found.")
+    elif float(np.nanstd(frame["ppg"].to_numpy(dtype=float))) < 1e-8:
+        errors.append("PPG signal is constant/flat. Check Samsung PPG channel extraction before training.")
     elif not np.isfinite(frame["hr"]).any():
         errors.append("No finite HR labels were found. Connect Polar H10 HR/RR before training.")
     elif float(frame["time"].max() - frame["time"].min()) < 30.0:
@@ -193,12 +239,18 @@ def numeric(value: Any) -> pd.Series:
     return pd.to_numeric(value, errors="coerce")
 
 
-def first_numeric_column(frame: pd.DataFrame, columns: tuple[str, ...]) -> pd.Series:
-    result = pd.Series(np.nan, index=frame.index, dtype=float)
+def best_ppg_column(frame: pd.DataFrame, columns: tuple[str, ...]) -> tuple[pd.Series, str | None]:
+    best: tuple[float, str, pd.Series] | None = None
     for column in columns:
         if column in frame.columns:
-            result = result.fillna(numeric(frame[column]))
-    return result
+            values = numeric(frame[column])
+            finite = values[np.isfinite(values)]
+            score = float(np.nanstd(finite.to_numpy(dtype=float))) if not finite.empty else -1.0
+            if best is None or score > best[0]:
+                best = (score, column, values)
+    if best is None:
+        return pd.Series(np.nan, index=frame.index, dtype=float), None
+    return best[2], best[1]
 
 
 def select_columns(frame: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame:
@@ -208,6 +260,7 @@ def select_columns(frame: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame
     for source, target in mapping.items():
         selected[target] = numeric(frame[source]) if source in frame.columns else np.nan
     selected = selected[np.isfinite(selected["timestamp_unix_ms"])].copy()
+    selected["timestamp_unix_ms"] = selected["timestamp_unix_ms"].astype(float)
     return selected.sort_values("timestamp_unix_ms").drop_duplicates("timestamp_unix_ms")
 
 

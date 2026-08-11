@@ -1,0 +1,24 @@
+{
+  "session_id": "session_20260723_165143",
+  "start_time_utc": "2026-07-23T07:51:43.065Z",
+  "stop_time_utc": "2026-07-23T07:52:27.286159Z",
+  "watch_model": "samsung SM-R910",
+  "phone_model": "samsung SM-A245F",
+  "polar_device_id": "1B115C36",
+  "ppg_channel": "green",
+  "ppg_sampling_rate_hz": 25,
+  "imu_source": "Samsung Health Sensor SDK ACCELEROMETER_CONTINUOUS",
+  "imu_sampling_rate_hz": 25,
+  "imu_unit": "raw_sensor_counts",
+  "imu_to_m_s2": "9.81 \/ (16383.75 \/ 4.0) * raw_value",
+  "ecg_source": "Polar H10",
+  "ecg_sampling_rate_hz": 130,
+  "ecg_unit": "microvolts",
+  "timestamp_unit": "nanoseconds",
+  "warnings": [
+    "Green PPG signal is all zero; check watch contact and competing sensors",
+    "IMU sample count is zero",
+    "PPG sample count is zero",
+    "Watch Stop acknowledgement timed out"
+  ]
+}

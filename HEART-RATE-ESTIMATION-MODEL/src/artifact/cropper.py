@@ -17,6 +17,12 @@ class CropMetadata:
     all_clean: bool = False
     all_noisy: bool = False
     kept_short_clean_segment: bool = False
+    clean_sample_count: int = 0
+    clean_fraction: float = 0.0
+    longest_clean_samples: int = 0
+    accepted: bool = True
+    abstained: bool = False
+    reject_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -34,6 +40,7 @@ class CropperConfig:
     min_clean_samples: int = 1
     mask_fill_value: float = 0.0
     min_output_samples: int = 1
+    min_clean_fraction: float = 0.0
     empty_policy: str = "empty"
 
 
@@ -69,6 +76,11 @@ def crop_artifact_regions(
         return CroppedSignal(values.copy(), metadata)
 
     percent = float(mask.mean() * 100.0)
+    clean_sample_count = int((~mask).sum())
+    clean_fraction = float(clean_sample_count / original_length)
+    clean_segments = _segments(mask, value=False)
+    longest_clean_samples = max((stop - start for start, stop in clean_segments), default=0)
+
     if cfg.mode == "mask":
         output = values.copy()
         output[mask] = float(cfg.mask_fill_value)
@@ -80,8 +92,24 @@ def crop_artifact_regions(
             mode="mask",
             all_clean=not mask.any(),
             all_noisy=bool(mask.all()),
+            clean_sample_count=clean_sample_count,
+            clean_fraction=clean_fraction,
+            longest_clean_samples=longest_clean_samples,
         )
         return CroppedSignal(output, metadata)
+    if cfg.mode == "longest_clean":
+        return _crop_longest_clean(
+            values,
+            mask,
+            cfg,
+            original_length=original_length,
+            removed_segments=removed_segments,
+            percent=percent,
+            clean_segments=clean_segments,
+            clean_sample_count=clean_sample_count,
+            clean_fraction=clean_fraction,
+            longest_clean_samples=longest_clean_samples,
+        )
     if cfg.mode != "crop":
         raise ValueError(f"Unknown cropper mode: {cfg.mode}")
 
@@ -93,6 +121,9 @@ def crop_artifact_regions(
             number_of_removed_segments=0,
             mode="crop",
             all_clean=True,
+            clean_sample_count=clean_sample_count,
+            clean_fraction=clean_fraction,
+            longest_clean_samples=longest_clean_samples,
         )
         return CroppedSignal(values.copy(), metadata)
 
@@ -105,6 +136,9 @@ def crop_artifact_regions(
                 number_of_removed_segments=1,
                 mode="crop",
                 all_noisy=True,
+                clean_sample_count=clean_sample_count,
+                clean_fraction=clean_fraction,
+                longest_clean_samples=longest_clean_samples,
             )
             return CroppedSignal(values.copy(), metadata)
         metadata = CropMetadata(
@@ -114,10 +148,13 @@ def crop_artifact_regions(
             number_of_removed_segments=1,
             mode="crop",
             all_noisy=True,
+            clean_sample_count=clean_sample_count,
+            clean_fraction=clean_fraction,
+            longest_clean_samples=longest_clean_samples,
+            accepted=True,
         )
         return CroppedSignal(np.empty(0, dtype=np.float32), metadata)
 
-    clean_segments = _segments(mask, value=False)
     min_len = max(1, int(cfg.min_clean_samples))
     kept = [(start, stop) for start, stop in clean_segments if stop - start >= min_len]
     kept_short = False
@@ -146,6 +183,71 @@ def crop_artifact_regions(
         number_of_removed_segments=removed_segments,
         mode="crop",
         kept_short_clean_segment=kept_short,
+        clean_sample_count=clean_sample_count,
+        clean_fraction=clean_fraction,
+        longest_clean_samples=longest_clean_samples,
+    )
+    return CroppedSignal(cropped, metadata)
+
+
+def _crop_longest_clean(
+    values: np.ndarray,
+    mask: np.ndarray,
+    cfg: CropperConfig,
+    *,
+    original_length: int,
+    removed_segments: int,
+    percent: float,
+    clean_segments: list[tuple[int, int]],
+    clean_sample_count: int,
+    clean_fraction: float,
+    longest_clean_samples: int,
+) -> CroppedSignal:
+    min_len = max(1, int(cfg.min_clean_samples))
+    min_fraction = max(0.0, min(1.0, float(cfg.min_clean_fraction)))
+    min_output = max(0, int(cfg.min_output_samples))
+    all_clean = not mask.any()
+    all_noisy = bool(mask.all())
+
+    accepted = longest_clean_samples >= min_len and clean_fraction >= min_fraction
+    reject_reason = None
+    if all_noisy:
+        reject_reason = "all_noisy"
+    elif longest_clean_samples < min_len:
+        reject_reason = "longest_clean_too_short"
+    elif clean_fraction < min_fraction:
+        reject_reason = "clean_fraction_too_low"
+
+    if accepted and clean_segments:
+        start, stop = max(clean_segments, key=lambda item: item[1] - item[0])
+        cropped = values[start:stop].astype(np.float32, copy=False)
+    else:
+        cropped = np.empty(0, dtype=np.float32)
+
+    if cropped.size < min_output and cfg.empty_policy == "keep_original":
+        cropped = values.copy().astype(np.float32, copy=False)
+        accepted = True
+        reject_reason = None
+    elif cropped.size < min_output and accepted:
+        accepted = False
+        reject_reason = "output_too_short"
+        cropped = np.empty(0, dtype=np.float32)
+
+    metadata = CropMetadata(
+        original_length=original_length,
+        cropped_length=int(cropped.size),
+        percent_removed=float(round(100.0 * (1.0 - (cropped.size / original_length)), 6)) if accepted else percent,
+        number_of_removed_segments=removed_segments,
+        mode="longest_clean",
+        all_clean=all_clean,
+        all_noisy=all_noisy,
+        kept_short_clean_segment=False,
+        clean_sample_count=clean_sample_count,
+        clean_fraction=clean_fraction,
+        longest_clean_samples=longest_clean_samples,
+        accepted=accepted,
+        abstained=not accepted,
+        reject_reason=reject_reason,
     )
     return CroppedSignal(cropped, metadata)
 

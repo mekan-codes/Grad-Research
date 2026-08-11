@@ -68,6 +68,7 @@ class FullPPGHRFramework(nn.Module):
 
         cropped_sequences: list[torch.Tensor] = []
         metadata: list[dict[str, Any]] = []
+        accepted_rows: list[bool] = []
         batch_size = padded_ppg.shape[0]
         ppg_2d = padded_ppg
         valid_2d = valid_mask
@@ -79,12 +80,15 @@ class FullPPGHRFramework(nn.Module):
             cropped = self.cropper(values, artifact_mask)
             cropped_tensor = torch.as_tensor(cropped.signal, dtype=torch.float32, device=device)
             cropped_sequences.append(cropped_tensor)
-            metadata.append(cropped.metadata.to_dict())
+            crop_meta = cropped.metadata.to_dict()
+            metadata.append(crop_meta)
+            accepted_rows.append(bool(crop_meta.get("accepted", True)))
 
         cropped_padded, cropped_valid_mask = pad_ppg_sequences(cropped_sequences)
         cropped_padded = cropped_padded.to(device)
         cropped_valid_mask = cropped_valid_mask.to(device)
         predicted_hr = self.hr_model(cropped_padded, cropped_valid_mask)
+        cleaned_accepted = torch.tensor(accepted_rows, dtype=torch.bool, device=device)
         return {
             "predicted_hr": predicted_hr,
             "artifact_mask": detection.artifact_mask,
@@ -92,6 +96,7 @@ class FullPPGHRFramework(nn.Module):
             "cropped_signal": cropped_padded,
             "cropped_valid_mask": cropped_valid_mask,
             "cropping_metadata": metadata,
+            "cleaned_accepted": cleaned_accepted,
         }
 
 
@@ -138,6 +143,7 @@ def build_full_framework(config: dict[str, Any], device: str | torch.device = "c
             min_clean_samples=int(crop_cfg.get("min_clean_samples", 1)),
             mask_fill_value=float(crop_cfg.get("mask_fill_value", 0.0)),
             min_output_samples=int(crop_cfg.get("min_output_samples", 1)),
+            min_clean_fraction=float(crop_cfg.get("min_clean_fraction", 0.0)),
             empty_policy=str(crop_cfg.get("empty_policy", "empty")),
         )
     )

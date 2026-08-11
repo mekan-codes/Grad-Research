@@ -1,0 +1,129 @@
+{
+  "prepared_dir": "preprocessing\\workflow_smoke_prepared_fresh",
+  "sampling_rate_hz": 64.0,
+  "window_sec": 30.0,
+  "subjects": [
+    {
+      "subject": "S1",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S1.CSV",
+      "rows": 597905,
+      "duration_sec": 9342.25,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S2",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S2.CSV",
+      "rows": 534226,
+      "duration_sec": 8347.265625,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S3",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S3.CSV",
+      "rows": 566665,
+      "duration_sec": 8854.125,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S4",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S4.CSV",
+      "rows": 589270,
+      "duration_sec": 9207.328125,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S5",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S5.CSV",
+      "rows": 599720,
+      "duration_sec": 9370.609375,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S6",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S6.CSV",
+      "rows": 637736,
+      "duration_sec": 9964.609375,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S7",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S7.CSV",
+      "rows": 603284,
+      "duration_sec": 9426.296875,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S8",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S8.CSV",
+      "rows": 524238,
+      "duration_sec": 8191.203125,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S9",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S9.CSV",
+      "rows": 557238,
+      "duration_sec": 8706.828125,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S10",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S10.CSV",
+      "rows": 692395,
+      "duration_sec": 10818.65625,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S11",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S11.CSV",
+      "rows": 586520,
+      "duration_sec": 9164.359375,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S12",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S12.CSV",
+      "rows": 509762,
+      "duration_sec": 7965.015625,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S13",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S13.CSV",
+      "rows": 592944,
+      "duration_sec": 9264.734375,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S14",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S14.CSV",
+      "rows": 578237,
+      "duration_sec": 9034.9375,
+      "has_hr": true,
+      "enough_for_one_window": true
+    },
+    {
+      "subject": "S15",
+      "file": "preprocessing\\workflow_smoke_prepared_fresh\\S15.CSV",
+      "rows": 515306,
+      "duration_sec": 8051.640625,
+      "has_hr": true,
+      "enough_for_one_window": true
+    }
+  ],
+  "window_count": 9025,
+  "dataset_error": null
+}

@@ -15,5 +15,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "TinyPPGCollector"
+rootProject.name = "ResearchLogger"
 include(":app", ":wear")

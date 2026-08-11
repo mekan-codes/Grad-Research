@@ -68,6 +68,26 @@ def test_train_val_split_never_contains_held_out_subject(tmp_path: Path) -> None
     assert "S2" not in _subjects_in_dataset(val_dataset)
 
 
+def test_fold_config_uses_one_raw_hr_checkpoint_only(tmp_path: Path) -> None:
+    config = {
+        "data": {},
+        "paths": {},
+        "training": {
+            "hr_checkpoint_dir": "old/raw",
+            "framework_checkpoint_dir": "old/tinyppg_cropped",
+        },
+    }
+
+    fold_config = build_fold_config(
+        config,
+        LosoFold(test_subject="S2", train_subjects=["S1", "S3"]),
+        tmp_path / "fold_S2",
+    )
+
+    assert fold_config["training"]["hr_checkpoint_dir"] == str(tmp_path / "fold_S2" / "checkpoints" / "raw")
+    assert "framework_checkpoint_dir" not in fold_config["training"]
+
+
 def test_requested_subjects_fail_when_csv_is_missing(tmp_path: Path) -> None:
     create_smoke_subject_csvs(tmp_path)
     (tmp_path / "S2.csv").unlink()
@@ -112,6 +132,7 @@ def test_tinyppg_adapter_handles_time_last_class_layout() -> None:
 def test_prediction_rows_put_raw_and_tinyppg_on_same_windows() -> None:
     tiny_output = {
         "artifact_mask": torch.tensor([[True, False, False], [False, False, True]]),
+        "cleaned_accepted": torch.tensor([True, False]),
         "cropping_metadata": [
             {
                 "original_length": 3,
@@ -120,14 +141,17 @@ def test_prediction_rows_put_raw_and_tinyppg_on_same_windows() -> None:
                 "number_of_removed_segments": 1,
                 "all_clean": False,
                 "all_noisy": False,
+                "accepted": True,
             },
             {
                 "original_length": 3,
-                "cropped_length": 2,
+                "cropped_length": 0,
                 "percent_removed": 33.333333,
                 "number_of_removed_segments": 1,
                 "all_clean": False,
                 "all_noisy": False,
+                "accepted": False,
+                "reject_reason": "longest_clean_too_short",
             },
         ],
     }
@@ -147,15 +171,27 @@ def test_prediction_rows_put_raw_and_tinyppg_on_same_windows() -> None:
 
     assert [(row["start"], row["stop"]) for row in rows] == [(0, 3), (3, 6)]
     assert [row["raw_prediction"] for row in rows] == [62.0, 65.0]
-    assert [row["tinyppg_prediction"] for row in rows] == [61.0, 72.0]
+    assert [row["tinyppg_prediction"] for row in rows] == [61.0, None]
     assert rows[0]["absolute_error_improvement_raw_minus_tinyppg"] == 1.0
+    assert rows[1]["tinyppg_abstained"] is True
+    assert rows[1]["tinyppg_reject_reason"] == "longest_clean_too_short"
 
 
-def test_loso_smoke_runner(tmp_path: Path) -> None:
+def test_loso_smoke_runner(tmp_path: Path, tinyppg_temp_checkpoint: tuple[Path, Path]) -> None:
     root = Path(__file__).resolve().parents[1]
-    checkpoint = root.parent / "Tiny-PPG-master" / "Save_Model" / "model_parameter-2023-5-31-1.pkl"
-    if not checkpoint.exists():
-        pytest.skip("Local TinyPPG checkpoint is not available")
+    _, checkpoint = tinyppg_temp_checkpoint
+    config_path = tmp_path / "loso_with_temp_tinyppg.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                f"inherits: '{(root / 'configs' / 'loso.yaml').as_posix()}'",
+                "",
+                "tinyppg:",
+                f"  checkpoint_path: '{checkpoint.as_posix()}'",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
     output_dir = tmp_path / "loso_smoke"
     result = subprocess.run(
@@ -163,7 +199,7 @@ def test_loso_smoke_runner(tmp_path: Path) -> None:
             sys.executable,
             "scripts/run_loso_experiment.py",
             "--config",
-            "configs/loso.yaml",
+            str(config_path),
             "--smoke-only",
             "--max-folds",
             "1",

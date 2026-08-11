@@ -69,11 +69,7 @@ def normalize_config_paths(config: dict[str, Any], base_dir: str | Path | None =
     _normalize_mapping_paths(updated.setdefault("tinyppg", {}), ("model_dir", "checkpoint_path"), base)
     _normalize_mapping_paths(updated.setdefault("project", {}), ("output_dir",), base)
     _normalize_mapping_paths(updated.setdefault("paths", {}), ("output_dir", "checkpoint_dir", "log_dir"), base)
-    _normalize_mapping_paths(
-        updated.setdefault("training", {}),
-        ("checkpoint_dir", "hr_checkpoint_dir", "framework_checkpoint_dir"),
-        base,
-    )
+    _normalize_mapping_paths(updated.setdefault("training", {}), ("checkpoint_dir", "hr_checkpoint_dir"), base)
     return updated
 
 
@@ -134,7 +130,6 @@ def apply_cli_overrides(
         updated["paths"]["checkpoint_dir"] = str(Path(output_dir) / "checkpoints")
         updated["paths"]["log_dir"] = str(Path(output_dir) / "logs")
         updated["training"]["hr_checkpoint_dir"] = str(Path(output_dir) / "checkpoints" / "baseline")
-        updated["training"]["framework_checkpoint_dir"] = str(Path(output_dir) / "checkpoints" / "full_framework")
     if resume is not None:
         updated["resume"] = resume
         updated["training"]["resume"] = resume

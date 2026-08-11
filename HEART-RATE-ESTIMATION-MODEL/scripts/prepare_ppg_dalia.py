@@ -16,10 +16,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.data.resampling import anti_alias_resample_uniform, interpolate_to_grid
+
 
 DEFAULT_TRAIN_SUBJECTS = [f"S{i}" for i in range(1, 11)]
 DEFAULT_VAL_SUBJECTS = [f"S{i}" for i in range(11, 14)]
 DEFAULT_TEST_SUBJECTS = [f"S{i}" for i in range(14, 16)]
+DEFAULT_TARGET_HZ = 25.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -31,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--train-subjects", default=",".join(DEFAULT_TRAIN_SUBJECTS), help="Comma-separated train subjects.")
     parser.add_argument("--val-subjects", default=",".join(DEFAULT_VAL_SUBJECTS), help="Comma-separated val subjects.")
     parser.add_argument("--test-subjects", default=",".join(DEFAULT_TEST_SUBJECTS), help="Comma-separated test subjects.")
+    parser.add_argument("--target-hz", type=float, default=DEFAULT_TARGET_HZ, help="Prepared output frequency in Hz.")
     parser.add_argument("--force", action="store_true", help="Overwrite existing prepared files.")
     return parser.parse_args()
 
@@ -47,6 +51,7 @@ def main() -> int:
             data_root=Path(args.data_root),
             output_dir=Path(args.output_dir),
             splits=splits,
+            target_hz=float(args.target_hz),
             force=bool(args.force),
         )
     except FileNotFoundError as exc:
@@ -61,6 +66,7 @@ def prepare_ppg_dalia_dataset(
     data_root: Path,
     output_dir: Path,
     splits: dict[str, list[str]] | None = None,
+    target_hz: float = DEFAULT_TARGET_HZ,
     force: bool = False,
 ) -> dict:
     splits = splits or {
@@ -78,6 +84,8 @@ def prepare_ppg_dalia_dataset(
     metadata = {
         "data_root": str(data_root),
         "output_dir": str(output_dir),
+        "source_ppg_hz": 64.0,
+        "target_hz": float(target_hz),
         "splits": splits,
         "subjects": {},
         "total_subjects": 0,
@@ -93,7 +101,7 @@ def prepare_ppg_dalia_dataset(
                 continue
             output_path = split_dir / f"{subject.upper()}.csv"
             if not output_path.exists() or force:
-                frame = prepare_one_pickle(pkl_path)
+                frame = prepare_one_pickle(pkl_path, target_hz=float(target_hz))
                 frame.to_csv(output_path, index=False)
             metadata["subjects"][subject.upper()] = {
                 "split": split_name,
@@ -136,7 +144,7 @@ def parse_subject_list(value: str | Iterable[str]) -> list[str]:
     return [str(part).strip().upper() for part in parts if str(part).strip()]
 
 
-def prepare_one_pickle(path: Path) -> pd.DataFrame:
+def prepare_one_pickle(path: Path, target_hz: float = DEFAULT_TARGET_HZ) -> pd.DataFrame:
     with path.open("rb") as handle:
         payload = pickle.load(handle, encoding="latin1")
 
@@ -147,13 +155,14 @@ def prepare_one_pickle(path: Path) -> pd.DataFrame:
         raise ValueError(f"{path} does not look like a PPG-DaLiA pickle with signal.wrist.BVP") from exc
 
     fs_ppg = 64.0
-    time = np.arange(bvp.size, dtype=float) / fs_ppg
-    frame = pd.DataFrame({"time": time, "ppg": bvp})
+    ppg, time = anti_alias_resample_uniform(bvp, source_hz=fs_ppg, target_hz=float(target_hz))
+    frame = pd.DataFrame({"time": time, "ppg": ppg})
+    duration = float((bvp.size - 1) / fs_ppg) if bvp.size else 0.0
 
     labels = np.asarray(payload.get("label", []), dtype=float).reshape(-1)
     if labels.size:
-        label_time = np.linspace(0.0, time[-1], labels.size)
-        frame["hr"] = np.interp(time, label_time, labels, left=np.nan, right=np.nan)
+        label_time = np.linspace(0.0, duration, labels.size)
+        frame["hr"] = interpolate_to_grid(label_time, labels, time)
     else:
         frame["hr"] = np.nan
 
@@ -166,12 +175,11 @@ def prepare_one_pickle(path: Path) -> pd.DataFrame:
         else:
             acc_values = None
         if acc_values is not None:
-            acc_time = np.linspace(0.0, time[-1], acc_values.shape[0])
+            acc_time = np.linspace(0.0, duration, acc_values.shape[0])
             for idx, name in enumerate(("acc_x", "acc_y", "acc_z")):
-                frame[name] = np.interp(time, acc_time, acc_values[:, idx], left=np.nan, right=np.nan)
+                frame[name] = interpolate_to_grid(acc_time, acc_values[:, idx], time)
     return frame
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
