@@ -11,29 +11,41 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.Environment;
 
+import com.google.android.gms.tasks.Tasks;
+import com.google.android.gms.wearable.Node;
+import com.google.android.gms.wearable.Wearable;
 import com.researchlogger.phone.polar.PolarH10Recorder;
 import com.researchlogger.phone.storage.CsvSessionWriter;
 import com.researchlogger.phone.storage.CsvSessionWriter.SessionMetadata;
+import com.researchlogger.phone.storage.SessionAudit;
 import com.researchlogger.phone.wear.WearCommandClient;
 import com.researchlogger.phone.wear.WearProtocol;
 
 import org.json.JSONObject;
 
+import java.io.File;
+import java.io.FileWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.List;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public final class RecordingForegroundService extends Service implements PolarH10Recorder.Sink {
     public static final String ACTION_START = "com.researchlogger.START";
     public static final String ACTION_STOP = "com.researchlogger.STOP";
     public static final String ACTION_EVENT = "com.researchlogger.EVENT";
     public static final String ACTION_EXPORT = "com.researchlogger.EXPORT";
+    public static final String ACTION_VALIDATE = "com.researchlogger.VALIDATE";
+    public static final String ACTION_REFRESH = "com.researchlogger.REFRESH";
+    public static final String ACTION_CONNECT_POLAR = "com.researchlogger.CONNECT_POLAR";
     public static final String ACTION_STATE = "com.researchlogger.STATE";
     public static final String EXTRA_LABEL = "label";
 
@@ -51,6 +63,8 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private CsvSessionWriter writer;
     private SessionMetadata metadata;
     private boolean recording;
+    private boolean stopping;
+    private long pendingStopNs;
     private long sessionStartNs;
     private long firstPpgNs;
     private long firstImuNs;
@@ -62,6 +76,8 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private String statusText = "Idle";
     private String watchStatus = "Watch not connected";
     private String polarStatus = "Polar H10 not connected";
+
+    private final Runnable stopTimeout = () -> io.execute(() -> finishStop("Watch stop/transfer acknowledgement timed out"));
 
     private final Runnable stateTicker = new Runnable() {
         @Override
@@ -77,6 +93,35 @@ public final class RecordingForegroundService extends Service implements PolarH1
         RecordingForegroundService service = liveService;
         if (service != null) {
             service.io.execute(() -> service.handleWearMessage(path, data));
+        }
+    }
+
+    public static void receiveWearFile(Context context, String sessionId, String fileName, long byteCount) {
+        RecordingForegroundService service = liveService;
+        if (service != null) {
+            service.io.execute(() -> {
+                service.statusText = "Received durable " + fileName + " (" + byteCount + " bytes)";
+                service.runAuditIfReady(sessionId);
+                service.broadcastState();
+            });
+        } else {
+            runAuditIfReady(context, sessionId);
+        }
+    }
+
+    public static void receiveWearFileError(Context context, String sessionId, String message) {
+        RecordingForegroundService service = liveService;
+        if (service != null) {
+            service.io.execute(() -> {
+                service.warn(message);
+                service.statusText = message;
+                service.broadcastState();
+            });
+        }
+        try (FileWriter writer = new FileWriter(new File(sessionFolder(context, sessionId),
+                "watch_transfer_error.txt"), false)) {
+            writer.write(message + "\n");
+        } catch (Exception ignored) {
         }
     }
 
@@ -105,6 +150,22 @@ public final class RecordingForegroundService extends Service implements PolarH1
             io.execute(() -> writeEvent(label == null ? "Custom" : label));
         } else if (ACTION_EXPORT.equals(action)) {
             io.execute(this::exportNow);
+        } else if (ACTION_VALIDATE.equals(action)) {
+            io.execute(() -> {
+                if (metadata == null) {
+                    statusText = "No session is available for pilot validation";
+                } else {
+                    runAudit(metadata.sessionId);
+                }
+                broadcastState();
+            });
+        } else if (ACTION_REFRESH.equals(action)) {
+            io.execute(this::broadcastState);
+        } else if (ACTION_CONNECT_POLAR.equals(action)) {
+            io.execute(() -> {
+                polarRecorder.connect(this);
+                broadcastState();
+            });
         }
         return START_STICKY;
     }
@@ -128,7 +189,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
             return;
         }
         try {
-            sessionStartNs = SystemClock.elapsedRealtimeNanos();
+            sessionStartNs = System.currentTimeMillis() * 1_000_000L;
             SessionMetadata.sessionStartNs = sessionStartNs;
             String sessionId = CsvSessionWriter.newSessionId();
             writer = new CsvSessionWriter(this, sessionId);
@@ -141,14 +202,15 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
             clearCounters();
             recording = true;
+            stopping = false;
             statusText = "Recording " + sessionId;
             startForeground(NOTIFICATION_ID, notification(statusText));
             writer.appendEvent(sessionStartNs, "start_recording", "start_recording");
 
             JSONObject payload = new JSONObject()
                     .put("session_id", sessionId)
-                    .put("phone_start_elapsed_ns", sessionStartNs);
-            wearCommandClient.send(WearProtocol.START_SESSION, payload.toString());
+                    .put("session_start_epoch_ns", sessionStartNs);
+            wearCommandClient.sendControl("start", payload.toString());
             boolean polarStarted = polarRecorder.start(this);
             if (!polarStarted) {
                 warn("Polar ECG did not start");
@@ -164,18 +226,33 @@ public final class RecordingForegroundService extends Service implements PolarH1
     }
 
     private void stopRecording() {
-        if (!recording) {
+        if (!recording || stopping) {
             return;
         }
-        long stopNs = SystemClock.elapsedRealtimeNanos();
-        recording = false;
-        wearCommandClient.send(WearProtocol.STOP_SESSION, "");
+        pendingStopNs = System.currentTimeMillis() * 1_000_000L;
+        stopping = true;
+        wearCommandClient.sendControl("stop", metadata == null ? "" : metadata.sessionId);
         polarRecorder.stop();
+        writer.appendEvent(pendingStopNs, "stop_requested", "stop_requested");
+        statusText = "Stopping: waiting for durable watch files";
+        handler.removeCallbacks(stopTimeout);
+        handler.postDelayed(stopTimeout, 30_000L);
+        broadcastState();
+    }
+
+    private void finishStop(String warning) {
+        if (!recording) return;
+        if (warning != null && !warning.isEmpty()) warn(warning);
+        recording = false;
+        stopping = false;
+        handler.removeCallbacks(stopTimeout);
+        long stopNs = pendingStopNs > 0L ? pendingStopNs : System.currentTimeMillis() * 1_000_000L;
         flushImuBuffer(Integer.MAX_VALUE);
         writer.appendEvent(stopNs, "stop_recording", "stop_recording");
         validateAndWriteMetadata(stopNs);
         writer.flush();
         writer.close();
+        runAuditIfReady(metadata.sessionId);
         statusText = "Stopped: " + writer.getFolder().getAbsolutePath();
         stopForeground(STOP_FOREGROUND_REMOVE);
         broadcastState();
@@ -189,7 +266,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         }
         if (recording) {
             flushImuBuffer(64);
-            validateAndWriteMetadata(SystemClock.elapsedRealtimeNanos());
+            validateAndWriteMetadata(System.currentTimeMillis() * 1_000_000L);
             writer.flush();
         }
         statusText = "Export folder: " + writer.getFolder().getAbsolutePath();
@@ -202,7 +279,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
             broadcastState();
             return;
         }
-        long timestampNs = SystemClock.elapsedRealtimeNanos();
+        long timestampNs = System.currentTimeMillis() * 1_000_000L;
         writer.appendEvent(timestampNs, "marker", label);
         statusText = "Event: " + label;
         broadcastState();
@@ -220,7 +297,11 @@ public final class RecordingForegroundService extends Service implements PolarH1
         } else if (recording && WearProtocol.WATCH_IMU_BATCH.equals(path)) {
             appendImuBatch(payload);
         } else if (WearProtocol.WATCH_DONE.equals(path)) {
-            watchStatus = "Watch stopped";
+            readWatchStatus(payload);
+            if (watchStatus.equals(payload) && !payload.isEmpty()) {
+                watchStatus = "Watch stopped";
+            }
+            if (stopping) finishStop(null);
         }
         broadcastState();
     }
@@ -245,7 +326,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
                 warn("Dropped corrupt PPG row from watch");
                 continue;
             }
-            long timestampNs = sessionStartNs + parseLong(cells[0]);
+            long timestampNs = parseLong(cells[0]);
             int ppg = (int) parseLong(cells[1]);
             if (timestampNs <= lastPpgNs) {
                 metadata.ppgMonotonic = false;
@@ -272,7 +353,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
                 continue;
             }
             imuBuffer.add(new ImuRow(
-                    sessionStartNs + parseLong(cells[0]),
+                    parseLong(cells[0]),
                     parseFloat(cells[1]),
                     parseFloat(cells[2]),
                     parseFloat(cells[3])));
@@ -305,10 +386,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         if (!recording || writer == null) {
             return;
         }
-        if (polarAnchorNs == 0L) {
-            polarAnchorNs = rawTimestampNs;
-        }
-        long timestampNs = sessionStartNs + Math.max(0L, rawTimestampNs - polarAnchorNs);
+        long timestampNs = rawTimestampNs;
         if (timestampNs <= lastEcgNs) {
             metadata.ecgMonotonic = false;
             warn("Dropped non-monotonic or duplicate ECG sample");
@@ -379,11 +457,13 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private void clearCounters() {
         warnings.clear();
         imuBuffer.clear();
+        pendingStopNs = 0L;
         firstPpgNs = firstImuNs = firstEcgNs = 0L;
         lastPpgNs = lastImuNs = lastEcgNs = 0L;
         polarAnchorNs = 0L;
         watchStatus = "Starting watch";
-        polarStatus = "Starting Polar H10";
+        polarStatus = polarRecorder.getConnectedDeviceId() == null
+                ? "Searching for Polar H10" : "Connected " + polarRecorder.getConnectedDeviceId();
     }
 
     private void closeActiveObjects() {
@@ -397,19 +477,20 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     private void broadcastState() {
         if (metadata != null && recording) {
-            long nowNs = SystemClock.elapsedRealtimeNanos();
+            long nowNs = System.currentTimeMillis() * 1_000_000L;
             long elapsedNs = Math.max(1L, nowNs - sessionStartNs);
             metadata.ppgHz = hz(metadata.ppgCount, firstPpgNs, lastPpgNs, elapsedNs);
             metadata.imuHz = hz(metadata.imuCount, firstImuNs, lastImuNs, elapsedNs);
             metadata.ecgHz = hz(metadata.ecgCount, firstEcgNs, lastEcgNs, elapsedNs);
         }
+        String liveWatchStatus = liveWatchStatus();
         Intent intent = new Intent(ACTION_STATE);
         intent.setPackage(getPackageName());
         intent.putExtra("recording", recording);
         intent.putExtra("status", statusText);
-        intent.putExtra("watch", watchStatus);
+        intent.putExtra("watch", liveWatchStatus);
         intent.putExtra("polar", polarStatus);
-        intent.putExtra("elapsed_ms", recording ? (SystemClock.elapsedRealtimeNanos() - sessionStartNs) / 1_000_000L : 0L);
+        intent.putExtra("elapsed_ms", recording ? (System.currentTimeMillis() * 1_000_000L - sessionStartNs) / 1_000_000L : 0L);
         intent.putExtra("ppg_count", metadata == null ? 0L : metadata.ppgCount);
         intent.putExtra("imu_count", metadata == null ? 0L : metadata.imuCount);
         intent.putExtra("ecg_count", metadata == null ? 0L : metadata.ecgCount);
@@ -418,6 +499,80 @@ public final class RecordingForegroundService extends Service implements PolarH1
         intent.putExtra("ecg_hz", metadata == null ? 0.0 : metadata.ecgHz);
         intent.putExtra("folder", writer == null ? "" : writer.getFolder().getAbsolutePath());
         sendBroadcast(intent);
+        pushStateToWatch(liveWatchStatus);
+    }
+
+    /**
+     * The cached watchStatus field only changes when a message arrives from the watch, so it can
+     * keep showing the "not connected" default long after the watch actually reconnects with
+     * nothing new to report. Cross-check it against the Wearable Data Layer's own live node list
+     * instead of trusting the cache blindly.
+     */
+    private String liveWatchStatus() {
+        boolean connected;
+        try {
+            List<Node> nodes = Tasks.await(Wearable.getNodeClient(this).getConnectedNodes(), 3, TimeUnit.SECONDS);
+            connected = !nodes.isEmpty();
+        } catch (Exception e) {
+            connected = false;
+        }
+        if (!connected) {
+            return "Not connected";
+        }
+        return watchStatus.toLowerCase(java.util.Locale.US).contains("not connected") ? "Connected" : watchStatus;
+    }
+
+    private void pushStateToWatch(String liveWatchStatus) {
+        try {
+            JSONObject json = new JSONObject();
+            json.put("recording", recording);
+            json.put("status", statusText);
+            json.put("watch", liveWatchStatus);
+            json.put("polar", polarStatus);
+            json.put("elapsed_ms", recording ? (System.currentTimeMillis() * 1_000_000L - sessionStartNs) / 1_000_000L : 0L);
+            json.put("ppg_count", metadata == null ? 0L : metadata.ppgCount);
+            json.put("imu_count", metadata == null ? 0L : metadata.imuCount);
+            json.put("ecg_count", metadata == null ? 0L : metadata.ecgCount);
+            json.put("ppg_hz", metadata == null ? 0.0 : metadata.ppgHz);
+            json.put("imu_hz", metadata == null ? 0.0 : metadata.imuHz);
+            json.put("ecg_hz", metadata == null ? 0.0 : metadata.ecgHz);
+            wearCommandClient.send(WearProtocol.PHONE_STATE, json.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void runAuditIfReady(String sessionId) {
+        runAuditIfReady(this, sessionId);
+        File result = new File(sessionFolder(this, sessionId), "pilot_validation.json");
+        if (result.isFile()) runAudit(sessionId);
+    }
+
+    private static void runAuditIfReady(Context context, String sessionId) {
+        File folder = sessionFolder(context, sessionId);
+        if (!new File(folder, ".watch_ppg_received").isFile()
+                || !new File(folder, ".watch_imu_received").isFile()) return;
+        try {
+            SessionAudit.Result audit = SessionAudit.evaluate(folder);
+            audit.writeJson(new File(folder, "pilot_validation.json"));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void runAudit(String sessionId) {
+        File folder = sessionFolder(this, sessionId);
+        try {
+            SessionAudit.Result audit = SessionAudit.evaluate(folder);
+            audit.writeJson(new File(folder, "pilot_validation.json"));
+            statusText = "Pilot validation: " + audit.summary();
+        } catch (Exception e) {
+            statusText = "Pilot validation failed to run: " + clean(e);
+        }
+    }
+
+    private static File sessionFolder(Context context, String sessionId) {
+        File base = new File(context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS), "sessions");
+        return new File(base, sessionId == null ? "unknown"
+                : sessionId.replaceAll("[^A-Za-z0-9_.-]", "_"));
     }
 
     private void createNotificationChannel() {

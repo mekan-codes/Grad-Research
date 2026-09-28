@@ -1,20 +1,28 @@
 package com.researchlogger.wear.comm;
 
 import android.content.Context;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import com.google.android.gms.tasks.Tasks;
+import com.google.android.gms.wearable.Asset;
 import com.google.android.gms.wearable.Node;
+import com.google.android.gms.wearable.PutDataMapRequest;
 import com.google.android.gms.wearable.Wearable;
 
 import org.json.JSONObject;
 
+import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class PhoneMessageClient {
+    public interface TransferCallback {
+        void onComplete(boolean success, String detail);
+    }
+
     private static final String TAG = "ResearchLoggerWatch";
 
     private final Context context;
@@ -49,6 +57,47 @@ public final class PhoneMessageClient {
             send(path, json.toString());
         } catch (Exception e) {
             send(path, message);
+        }
+    }
+
+    public void sendFinalFiles(String sessionId, File ppgFile, File imuFile, TransferCallback callback) {
+        executor.execute(() -> {
+            boolean ppgQueued = queueFile(sessionId, ppgFile);
+            boolean imuQueued = queueFile(sessionId, imuFile);
+            boolean success = ppgQueued && imuQueued;
+            callback.onComplete(success, success
+                    ? "Durable watch files queued for transfer"
+                    : "One or more durable watch files could not be queued");
+        });
+    }
+
+    private boolean queueFile(String sessionId, File file) {
+        if (file == null || !file.isFile()) {
+            return false;
+        }
+        ParcelFileDescriptor descriptor = null;
+        try {
+            descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
+            PutDataMapRequest request = PutDataMapRequest.create(
+                    "/researchlogger/watch_file/" + sessionId + "/" + file.getName());
+            request.getDataMap().putString("session_id", sessionId);
+            request.getDataMap().putString("file_name", file.getName());
+            request.getDataMap().putLong("byte_count", file.length());
+            request.getDataMap().putLong("nonce", System.currentTimeMillis());
+            request.getDataMap().putAsset("file", Asset.createFromFd(descriptor));
+            Tasks.await(Wearable.getDataClient(context).putDataItem(
+                    request.asPutDataRequest().setUrgent()));
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "Watch file queue failed: " + file.getName(), e);
+            return false;
+        } finally {
+            if (descriptor != null) {
+                try {
+                    descriptor.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 

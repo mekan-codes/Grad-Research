@@ -23,9 +23,9 @@ import java.util.TimeZone;
 
 public final class CsvSessionWriter {
     public static final String PPG_HEADER = "timestamp_ns,elapsed_ms,ppg_green";
-    public static final String IMU_HEADER = "timestamp_ns,elapsed_ms,acc_x,acc_y,acc_z";
+    public static final String IMU_HEADER = "timestamp_ns,elapsed_ms,accel_x,accel_y,accel_z";
     public static final String ECG_HEADER = "timestamp_ns,elapsed_ms,ecg_uv";
-    public static final String EVENTS_HEADER = "timestamp_ns,elapsed_ms,event,label";
+    public static final String EVENTS_HEADER = "timestamp_ns,elapsed_ms,event_type,event_value";
 
     private static final long NS_PER_MS = 1_000_000L;
 

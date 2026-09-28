@@ -1,7 +1,0 @@
-runs/
-__pycache__/
-.pytest_cache/
-*.pyc
-*.pth
-*.pt
-*.ckpt

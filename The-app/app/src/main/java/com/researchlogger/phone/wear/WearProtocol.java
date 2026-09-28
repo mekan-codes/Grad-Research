@@ -12,6 +12,12 @@ public final class WearProtocol {
     public static final String WATCH_IMU_BATCH = PREFIX + "/watch_imu_batch";
     public static final String WATCH_ERROR = PREFIX + "/watch_error";
     public static final String WATCH_DONE = PREFIX + "/watch_done";
+    public static final String CONTROL = PREFIX + "/control";
+    public static final String WATCH_FILE_PREFIX = PREFIX + "/watch_file";
+    public static final String WATCH_FILE_ACK = PREFIX + "/watch_file_ack";
+    public static final String WATCH_FILE_ACK_PREFIX = PREFIX + "/watch_file_ack_item";
+    public static final String PHONE_COMMAND = PREFIX + "/phone_command";
+    public static final String PHONE_STATE = PREFIX + "/phone_state";
 
     private WearProtocol() {
     }

@@ -69,6 +69,7 @@ public final class MainActivity extends Activity {
         } else {
             registerReceiver(stateReceiver, filter);
         }
+        send(RecordingForegroundService.ACTION_REFRESH, null);
     }
 
     @Override
@@ -90,6 +91,10 @@ public final class MainActivity extends Activity {
         root.addView(title);
         watchStatus = addLine(root, "Watch: not connected");
         polarStatus = addLine(root, "Polar H10: not connected");
+        LinearLayout connections = row();
+        connections.addView(button("Check watch", () -> send(RecordingForegroundService.ACTION_REFRESH, null)));
+        connections.addView(button("Connect H10", () -> send(RecordingForegroundService.ACTION_CONNECT_POLAR, null)));
+        root.addView(connections);
         elapsed = addLine(root, "Elapsed: 00:00:00");
         ppg = addLine(root, "PPG: 0 samples, 0.00 Hz");
         imu = addLine(root, "IMU: 0 samples, 0.00 Hz");
@@ -98,20 +103,37 @@ public final class MainActivity extends Activity {
         LinearLayout controls = row();
         controls.addView(button("Start", () -> send(RecordingForegroundService.ACTION_START, null)));
         controls.addView(button("Stop", () -> send(RecordingForegroundService.ACTION_STOP, null)));
-        controls.addView(button("Export", () -> send(RecordingForegroundService.ACTION_EXPORT, null)));
+        controls.addView(button("Pilot check", () -> send(RecordingForegroundService.ACTION_VALIDATE, null)));
         root.addView(controls);
 
+        TextView protocol = text(
+                "Controlled protocol: 5 min each — Rest, Reading, Standing, Wrist motion, Typing, Walk, Brisk walk, Recovery, Final rest. Then mark Free living and continue normal activities for as long as planned.",
+                15, false);
+        root.addView(protocol);
+
         LinearLayout events1 = row();
-        events1.addView(button("Rest", () -> event("Rest")));
-        events1.addView(button("Walk", () -> event("Walk")));
-        events1.addView(button("Run", () -> event("Run")));
+        events1.addView(button("Rest 1", () -> event("REST_1")));
+        events1.addView(button("Reading", () -> event("READING")));
+        events1.addView(button("Standing", () -> event("STANDING")));
         root.addView(events1);
 
         LinearLayout events2 = row();
-        events2.addView(button("Motion", () -> event("Motion")));
-        events2.addView(button("Recovery", () -> event("Recovery")));
-        events2.addView(button("Custom", this::customEvent));
+        events2.addView(button("Wrist motion", () -> event("WRIST_MOTION")));
+        events2.addView(button("Typing", () -> event("TYPING")));
+        events2.addView(button("Walk", () -> event("WALK")));
         root.addView(events2);
+
+        LinearLayout events3 = row();
+        events3.addView(button("Brisk walk", () -> event("BRISK_WALK")));
+        events3.addView(button("Recovery", () -> event("RECOVERY")));
+        events3.addView(button("Final rest", () -> event("REST_2")));
+        root.addView(events3);
+
+        LinearLayout events4 = row();
+        events4.addView(button("Free living", () -> event("FREE_LIVING")));
+        events4.addView(button("Export path", () -> send(RecordingForegroundService.ACTION_EXPORT, null)));
+        events4.addView(button("Custom", this::customEvent));
+        root.addView(events4);
 
         status = addLine(root, "Status: Idle");
         folder = addLine(root, "Export:");

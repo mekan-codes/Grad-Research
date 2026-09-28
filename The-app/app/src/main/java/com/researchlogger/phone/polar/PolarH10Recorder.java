@@ -1,6 +1,7 @@
 package com.researchlogger.phone.polar;
 
 import android.Manifest;
+import android.bluetooth.BluetoothAdapter;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -15,10 +16,15 @@ import com.polar.sdk.api.model.PolarHealthThermometerData;
 import com.polar.sdk.api.model.PolarSensorSetting;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.disposables.Disposable;
@@ -40,6 +46,12 @@ public final class PolarH10Recorder {
     private volatile CountDownLatch connectedLatch;
     private Disposable scanDisposable;
     private Disposable ecgDisposable;
+    private long sensorToEpochOffsetNs = Long.MIN_VALUE;
+    private final ScheduledExecutorService recovery = Executors.newSingleThreadScheduledExecutor();
+    private final AtomicBoolean streamStarting = new AtomicBoolean(false);
+    private volatile boolean running;
+    private volatile Sink activeSink;
+    private volatile Sink connectionSink;
 
     public PolarH10Recorder(Context context) {
         this.context = context.getApplicationContext();
@@ -53,15 +65,24 @@ public final class PolarH10Recorder {
         api.setApiCallback(new PolarBleApiCallback() {
             @Override
             public void blePowerStateChanged(boolean powered) {
+                if (!powered && connectionSink != null) {
+                    connectionSink.onWarning("Bluetooth is off; turn it on to connect the Polar H10");
+                }
             }
 
             @Override
             public void deviceConnecting(PolarDeviceInfo polarDeviceInfo) {
+                if (connectionSink != null) {
+                    connectionSink.onStatus("Connecting Polar H10 " + polarDeviceInfo.getDeviceId());
+                }
             }
 
             @Override
             public void deviceConnected(PolarDeviceInfo polarDeviceInfo) {
                 connectedDeviceId = polarDeviceInfo.getDeviceId();
+                if (connectionSink != null) {
+                    connectionSink.onStatus("Connected " + connectedDeviceId);
+                }
                 CountDownLatch latch = connectedLatch;
                 if (latch != null) {
                     latch.countDown();
@@ -72,11 +93,23 @@ public final class PolarH10Recorder {
             public void deviceDisconnected(PolarDeviceInfo polarDeviceInfo) {
                 if (polarDeviceInfo.getDeviceId().equals(connectedDeviceId)) {
                     connectedDeviceId = null;
+                    Sink sink = activeSink;
+                    if (running && sink != null) {
+                        sink.onWarning("Polar H10 disconnected; automatic reconnection started");
+                        scheduleReconnect(polarDeviceInfo.getDeviceId(), sink);
+                    } else if (connectionSink != null) {
+                        connectionSink.onWarning("Polar H10 disconnected; tap Connect H10 to reconnect");
+                    }
                 }
             }
 
             @Override
             public void bleSdkFeatureReady(String identifier, PolarBleApi.PolarBleSdkFeature feature) {
+                Sink sink = activeSink;
+                if (running && sink != null
+                        && feature == PolarBleApi.PolarBleSdkFeature.FEATURE_POLAR_ONLINE_STREAMING) {
+                    recovery.execute(() -> startEcgStream(identifier, sink));
+                }
             }
 
             @Override
@@ -93,45 +126,66 @@ public final class PolarH10Recorder {
         return connectedDeviceId;
     }
 
-    public boolean start(Sink sink) {
+    public boolean connect(Sink sink) {
+        connectionSink = sink;
         if (!hasBlePermission()) {
-            sink.onWarning("Bluetooth permission denied; Polar ECG did not start");
+            sink.onWarning("Bluetooth permission denied; allow Nearby devices to connect the Polar H10");
             return false;
         }
+        BluetoothAdapter bluetooth = BluetoothAdapter.getDefaultAdapter();
+        if (bluetooth == null || !bluetooth.isEnabled()) {
+            sink.onWarning("Bluetooth is off; turn it on to connect the Polar H10");
+            return false;
+        }
+        if (connectedDeviceId != null) {
+            sink.onStatus("Connected " + connectedDeviceId);
+            return true;
+        }
         try {
-            String deviceId = connectedDeviceId;
+            String deviceId = findH10(sink);
             if (deviceId == null) {
-                deviceId = findH10(sink);
-            }
-            if (deviceId == null) {
-                sink.onWarning("Polar H10 not found; ECG sample count will remain zero");
+                sink.onWarning("Polar H10 not found. Wear the moistened belt and keep it near the phone, then retry.");
                 return false;
             }
 
             connectedLatch = new CountDownLatch(1);
             sink.onStatus("Connecting Polar H10 " + deviceId);
             api.connectToDevice(deviceId);
-            connectedLatch.await(20, TimeUnit.SECONDS);
+            boolean connected = connectedLatch.await(20, TimeUnit.SECONDS);
             connectedLatch = null;
-            connectedDeviceId = deviceId;
-
-            PolarSensorSetting settings = api
-                    .requestStreamSettings(deviceId, PolarBleApi.PolarDeviceDataType.ECG)
-                    .blockingGet()
-                    .maxSettings();
-            Flowable<?> flowable = api.startEcgStreaming(deviceId, settings);
-            ecgDisposable = flowable.subscribe(
-                    data -> handleEcgBatch(data, sink),
-                    error -> sink.onWarning("Polar ECG stream error: " + clean(error)));
-            sink.onStatus("Polar H10 ECG recording");
+            if (!connected || !deviceId.equals(connectedDeviceId)) {
+                sink.onWarning("Polar H10 connection timed out; check the belt and retry");
+                return false;
+            }
+            sink.onStatus("Connected " + deviceId);
             return true;
-        } catch (Exception e) {
-            sink.onWarning("Polar ECG start failed: " + clean(e));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            sink.onWarning("Polar H10 connection interrupted");
             return false;
+        } catch (Exception e) {
+            sink.onWarning("Polar H10 connection failed: " + clean(e));
+            return false;
+        } finally {
+            connectedLatch = null;
         }
     }
 
+    public boolean start(Sink sink) {
+        sensorToEpochOffsetNs = Long.MIN_VALUE;
+        activeSink = sink;
+        running = true;
+        if (!connect(sink)) return false;
+        String deviceId = connectedDeviceId;
+        sink.onStatus("Polar H10 connected; starting ECG");
+        recovery.execute(() -> startEcgStream(deviceId, sink));
+        return true;
+    }
+
     public void stop() {
+        running = false;
+        activeSink = null;
+        streamStarting.set(false);
         if (ecgDisposable != null) {
             ecgDisposable.dispose();
             ecgDisposable = null;
@@ -144,10 +198,56 @@ public final class PolarH10Recorder {
 
     public void shutdown() {
         stop();
+        recovery.shutdownNow();
         try {
             api.shutDown();
         } catch (Exception ignored) {
         }
+    }
+
+    private boolean startEcgStream(String deviceId, Sink sink) {
+        if (!running || deviceId == null || !streamStarting.compareAndSet(false, true)) return false;
+        try {
+            if (ecgDisposable != null && !ecgDisposable.isDisposed()) return true;
+            PolarSensorSetting settings = api
+                    .requestStreamSettings(deviceId, PolarBleApi.PolarDeviceDataType.ECG)
+                    .blockingGet()
+                    .maxSettings();
+            Flowable<?> flowable = api.startEcgStreaming(deviceId, settings);
+            ecgDisposable = flowable.subscribe(
+                    data -> handleEcgBatch(data, sink),
+                    error -> {
+                        ecgDisposable = null;
+                        sink.onWarning("Polar ECG stream error; restart scheduled: " + clean(error));
+                        scheduleStreamRestart(deviceId, sink);
+                    });
+            sink.onStatus("Polar H10 ECG recording");
+            return true;
+        } catch (Exception e) {
+            sink.onWarning("Polar ECG restart failed: " + clean(e));
+            scheduleStreamRestart(deviceId, sink);
+            return false;
+        } finally {
+            streamStarting.set(false);
+        }
+    }
+
+    private void scheduleStreamRestart(String deviceId, Sink sink) {
+        if (!running || deviceId == null) return;
+        recovery.schedule(() -> startEcgStream(deviceId, sink), 2L, TimeUnit.SECONDS);
+    }
+
+    private void scheduleReconnect(String deviceId, Sink sink) {
+        if (!running || deviceId == null) return;
+        recovery.schedule(() -> {
+            if (!running) return;
+            try {
+                api.connectToDevice(deviceId);
+            } catch (Exception e) {
+                sink.onWarning("Polar reconnect failed; retrying: " + clean(e));
+                scheduleReconnect(deviceId, sink);
+            }
+        }, 2L, TimeUnit.SECONDS);
     }
 
     private String findH10(Sink sink) throws InterruptedException {
@@ -161,7 +261,11 @@ public final class PolarH10Recorder {
                         found[0] = device.getDeviceId();
                         latch.countDown();
                     }
-                }, error -> latch.countDown());
+                }, error -> {
+                    Log.w(TAG, "Polar H10 scan failed", error);
+                    sink.onWarning("Polar H10 scan failed: " + clean(error));
+                    latch.countDown();
+                });
         latch.await(16, TimeUnit.SECONDS);
         if (scanDisposable != null) {
             scanDisposable.dispose();
@@ -182,27 +286,40 @@ public final class PolarH10Recorder {
             return;
         }
 
+        List<Object> samples = new ArrayList<>();
+        for (Object sample : (Iterable<?>) samplesObject) samples.add(sample);
+        if (samples.isEmpty()) return;
+
         long batchTimestamp = longOrZero(call(batch, "getTimeStamp"));
-        int count = 0;
-        for (Object ignored : (Iterable<?>) samplesObject) {
-            count++;
-        }
-        int index = 0;
-        for (Object sample : (Iterable<?>) samplesObject) {
-            int ecgUv = intOrZero(firstNonNull(call(sample, "getVoltage"), call(sample, "getEcg")));
-            long sampleTimestamp = longOrZero(call(sample, "getTimeStamp"));
-            long timestampNs;
+        long[] rawTimestamps = new long[samples.size()];
+        for (int index = 0; index < samples.size(); index++) {
+            long sampleTimestamp = longOrZero(call(samples.get(index), "getTimeStamp"));
             if (sampleTimestamp > 0L) {
-                timestampNs = sampleTimestamp;
+                rawTimestamps[index] = sampleTimestamp;
             } else if (batchTimestamp > 0L) {
-                // Polar BLE SDK ECG batches are treated as first-sample anchored when only a batch timestamp is exposed.
-                timestampNs = batchTimestamp + (index * ECG_INTERVAL_NS);
+                // Polar PMD exposes the batch timestamp as the final-sample anchor.
+                rawTimestamps[index] = batchTimestamp - ((samples.size() - 1L - index) * ECG_INTERVAL_NS);
+            }
+        }
+        long rawLast = rawTimestamps[rawTimestamps.length - 1];
+        if (rawLast > 0L && rawLast < 100_000_000_000_000_000L && sensorToEpochOffsetNs == Long.MIN_VALUE) {
+            sensorToEpochOffsetNs = System.currentTimeMillis() * 1_000_000L - rawLast;
+        }
+
+        for (int index = 0; index < samples.size(); index++) {
+            Object sample = samples.get(index);
+            int ecgUv = intOrZero(firstNonNull(call(sample, "getVoltage"), call(sample, "getEcg")));
+            long timestampNs;
+            if (rawTimestamps[index] >= 100_000_000_000_000_000L) {
+                timestampNs = rawTimestamps[index];
+            } else if (rawTimestamps[index] > 0L && sensorToEpochOffsetNs != Long.MIN_VALUE) {
+                timestampNs = rawTimestamps[index] + sensorToEpochOffsetNs;
             } else {
-                timestampNs = sink.sessionStartNs() + (index * ECG_INTERVAL_NS);
-                sink.onWarning("Polar ECG timestamp missing; generated from phone session clock");
+                timestampNs = System.currentTimeMillis() * 1_000_000L
+                        - ((samples.size() - 1L - index) * ECG_INTERVAL_NS);
+                sink.onWarning("Polar ECG timestamp missing; generated from phone receipt time");
             }
             sink.onEcg(timestampNs, ecgUv);
-            index++;
         }
     }
 

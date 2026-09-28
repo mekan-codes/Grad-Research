@@ -14,6 +14,8 @@ import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
@@ -33,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Executors;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -40,6 +43,10 @@ public final class WatchRecordingService extends Service implements SensorEventL
     public static final String ACTION_START = "com.researchlogger.watch.START";
     public static final String ACTION_STOP = "com.researchlogger.watch.STOP";
     public static final String ACTION_STATUS = "com.researchlogger.watch.STATUS";
+    public static final String ACTION_PHONE_STATE = "com.researchlogger.watch.PHONE_STATE";
+    public static final String EXTRA_STATE_JSON = "state_json";
+    public static final String EXTRA_SESSION_ID = "session_id";
+    public static final String EXTRA_START_EPOCH_NS = "session_start_epoch_ns";
 
     private static final String TAG = "ResearchLoggerWatch";
     private static final String CHANNEL_ID = "watch_recording";
@@ -50,6 +57,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private final StringBuilder ppgRows = new StringBuilder();
     private final StringBuilder imuRows = new StringBuilder();
     private final ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private PhoneMessageClient phoneClient;
     private SensorManager sensorManager;
@@ -58,12 +66,20 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private HealthTracker ppgTracker;
     private PowerManager.WakeLock wakeLock;
     private boolean recording;
+    private boolean stopping;
+    private String sessionId;
+    private long sessionStartEpochNs;
+    private long sensorToEpochOffsetNs;
     private long startElapsedNs;
-    private long startWallMs;
     private long ppgCount;
     private long imuCount;
     private long lastPpgElapsedNs;
     private long lastImuElapsedNs;
+    private volatile long lastPpgProgressMs;
+    private volatile long lastSamsungReconnectMs;
+    private volatile boolean samsungReconnectScheduled;
+    private WatchSessionWriter sessionWriter;
+    private volatile CountDownLatch ppgFlushLatch;
 
     public static Intent command(Context context, String action) {
         return new Intent(context, WatchRecordingService.class).setAction(action);
@@ -83,7 +99,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_START.equals(action)) {
-            startRecording();
+            startRecording(intent);
         } else if (ACTION_STOP.equals(action)) {
             stopRecording();
         } else if (ACTION_STATUS.equals(action)) {
@@ -99,13 +115,19 @@ public final class WatchRecordingService extends Service implements SensorEventL
 
     @Override
     public void onDestroy() {
-        stopRecording();
+        if (recording && !stopping) {
+            recording = false;
+            stopSamsungPpg();
+            if (sensorManager != null) sensorManager.unregisterListener(this);
+            if (sessionWriter != null) sessionWriter.close();
+            releaseWakeLock();
+        }
         executor.shutdownNow();
         phoneClient.shutdown();
         super.onDestroy();
     }
 
-    private void startRecording() {
+    private void startRecording(Intent intent) {
         if (recording) {
             return;
         }
@@ -113,13 +135,32 @@ public final class WatchRecordingService extends Service implements SensorEventL
             sendError("Watch BODY_SENSORS permission denied");
             return;
         }
+        sessionId = intent == null ? null : intent.getStringExtra(EXTRA_SESSION_ID);
+        if (sessionId == null || sessionId.trim().isEmpty()) {
+            sessionId = "session_" + System.currentTimeMillis();
+        }
+        sessionStartEpochNs = intent == null ? 0L : intent.getLongExtra(EXTRA_START_EPOCH_NS, 0L);
+        if (sessionStartEpochNs <= 0L) {
+            sessionStartEpochNs = System.currentTimeMillis() * 1_000_000L;
+        }
+        sensorToEpochOffsetNs = System.currentTimeMillis() * 1_000_000L - SystemClock.elapsedRealtimeNanos();
+        try {
+            sessionWriter = new WatchSessionWriter(this, sessionId, sessionStartEpochNs);
+            sessionWriter.open();
+        } catch (Exception e) {
+            sendError("Watch durable storage could not start: " + clean(e));
+            return;
+        }
         recording = true;
+        stopping = false;
         ppgCount = 0L;
         imuCount = 0L;
         lastPpgElapsedNs = 0L;
         lastImuElapsedNs = 0L;
+        lastPpgProgressMs = SystemClock.elapsedRealtime();
+        lastSamsungReconnectMs = 0L;
+        samsungReconnectScheduled = false;
         startElapsedNs = SystemClock.elapsedRealtimeNanos();
-        startWallMs = System.currentTimeMillis();
         startForeground(NOTIFICATION_ID, notification("Recording green PPG and accelerometer"));
         acquireWakeLock();
         startAccelerometer();
@@ -128,17 +169,52 @@ public final class WatchRecordingService extends Service implements SensorEventL
     }
 
     private void stopRecording() {
-        if (!recording) {
+        if (!recording || stopping) {
             return;
+        }
+        stopping = true;
+        phoneClient.sendStatus(WearProtocol.WATCH_STATUS,
+                "Stopping and finalizing durable watch files", true, ppgCount, imuCount);
+        executor.execute(this::finalizeRecording);
+    }
+
+    private void finalizeRecording() {
+        CountDownLatch latch = new CountDownLatch(1);
+        ppgFlushLatch = latch;
+        try {
+            if (ppgTracker != null && ppgTracker.flush()) {
+                latch.await(5L, TimeUnit.SECONDS);
+            }
+        } catch (Exception e) {
+            sendError("Final PPG flush warning: " + clean(e));
+        } finally {
+            ppgFlushLatch = null;
         }
         recording = false;
         flushBuffers();
         stopSamsungPpg();
         sensorManager.unregisterListener(this);
         releaseWakeLock();
-        phoneClient.sendStatus(WearProtocol.WATCH_DONE, "Watch recording stopped", false, ppgCount, imuCount);
-        stopForeground(STOP_FOREGROUND_REMOVE);
-        stopSelf();
+        if (sessionWriter != null) {
+            sessionWriter.flush();
+            sessionWriter.close();
+            WatchSessionWriter finalized = sessionWriter;
+            phoneClient.sendFinalFiles(sessionId, finalized.getPpgFile(), finalized.getImuFile(),
+                    (success, detail) -> {
+                        phoneClient.sendStatus(WearProtocol.WATCH_DONE, detail, false, ppgCount, imuCount);
+                        mainHandler.postDelayed(() -> {
+                            stopForeground(STOP_FOREGROUND_REMOVE);
+                            stopSelf();
+                        }, 1500L);
+                    });
+        } else {
+            phoneClient.sendStatus(WearProtocol.WATCH_DONE,
+                    "Watch stopped without durable files", false, ppgCount, imuCount);
+            mainHandler.postDelayed(() -> {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+                stopSelf();
+            }, 1500L);
+        }
     }
 
     private void startAccelerometer() {
@@ -175,13 +251,13 @@ public final class WatchRecordingService extends Service implements SensorEventL
                 @Override
                 public void onConnectionEnded() {
                     if (recording) {
-                        sendError("Samsung Health Sensor SDK connection ended");
+                        requestSamsungReconnect("Samsung Health Sensor SDK connection ended");
                     }
                 }
 
                 @Override
                 public void onConnectionFailed(HealthTrackerException e) {
-                    sendError("Samsung Health Sensor SDK connection failed: " + clean(e));
+                    requestSamsungReconnect("Samsung Health Sensor SDK connection failed: " + clean(e));
                 }
             }, getApplicationContext());
             healthService.connectService();
@@ -210,11 +286,13 @@ public final class WatchRecordingService extends Service implements SensorEventL
         @Override
         public void onFlushCompleted() {
             flushBuffers();
+            CountDownLatch latch = ppgFlushLatch;
+            if (latch != null) latch.countDown();
         }
 
         @Override
         public void onError(HealthTracker.TrackerError error) {
-            sendError("Green PPG tracker error: " + error.name());
+            requestSamsungReconnect("Green PPG tracker error: " + error.name());
         }
     };
 
@@ -229,9 +307,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private long ppgElapsedNs(DataPoint point) {
         long candidate;
         try {
-            candidate = (point.getTimestamp() - startWallMs) * 1_000_000L;
+            candidate = toEpochNanos(point.getTimestamp());
         } catch (Exception e) {
-            candidate = SystemClock.elapsedRealtimeNanos() - startElapsedNs;
+            candidate = SystemClock.elapsedRealtimeNanos() + sensorToEpochOffsetNs;
         }
         if (candidate <= lastPpgElapsedNs) {
             candidate = lastPpgElapsedNs + 1L;
@@ -241,7 +319,15 @@ public final class WatchRecordingService extends Service implements SensorEventL
     }
 
     private void appendPpg(long elapsedNs, int green) {
+        try {
+            elapsedNs = sessionWriter.appendPpg(elapsedNs, green);
+        } catch (Exception e) {
+            sendError("Watch PPG storage failed: " + clean(e));
+            stopRecording();
+            return;
+        }
         synchronized (bufferLock) {
+            lastPpgProgressMs = SystemClock.elapsedRealtime();
             ppgRows.append(elapsedNs).append(',').append(green).append('\n');
             ppgCount++;
             if (ppgCount % 25L == 0L) {
@@ -255,11 +341,18 @@ public final class WatchRecordingService extends Service implements SensorEventL
         if (!recording || event.values.length < 3) {
             return;
         }
-        long elapsedNs = event.timestamp - startElapsedNs;
+        long elapsedNs = event.timestamp + sensorToEpochOffsetNs;
         if (elapsedNs <= lastImuElapsedNs) {
             elapsedNs = lastImuElapsedNs + 1L;
         }
         lastImuElapsedNs = elapsedNs;
+        try {
+            elapsedNs = sessionWriter.appendImu(elapsedNs, event.values[0], event.values[1], event.values[2]);
+        } catch (Exception e) {
+            sendError("Watch IMU storage failed: " + clean(e));
+            stopRecording();
+            return;
+        }
         synchronized (bufferLock) {
             imuRows.append(elapsedNs)
                     .append(',').append(String.format(Locale.US, "%f", event.values[0]))
@@ -292,6 +385,43 @@ public final class WatchRecordingService extends Service implements SensorEventL
         if (!imu.isEmpty()) {
             phoneClient.send(WearProtocol.WATCH_IMU_BATCH, imu);
         }
+        if (sessionWriter != null) sessionWriter.flush();
+        if (recording && !stopping
+                && SystemClock.elapsedRealtime() - lastPpgProgressMs > 10_000L) {
+            requestSamsungReconnect("Green PPG data stalled for more than 10 seconds");
+        }
+    }
+
+    private void requestSamsungReconnect(String reason) {
+        if (!recording || stopping || samsungReconnectScheduled) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastSamsungReconnectMs < 10_000L) return;
+        samsungReconnectScheduled = true;
+        lastSamsungReconnectMs = now;
+        sendError(reason + "; reconnect scheduled");
+        executor.schedule(() -> {
+            try {
+                if (recording && !stopping) {
+                    stopSamsungPpg();
+                    startSamsungGreenPpg();
+                    lastPpgProgressMs = SystemClock.elapsedRealtime();
+                }
+            } finally {
+                samsungReconnectScheduled = false;
+            }
+        }, 2L, TimeUnit.SECONDS);
+    }
+
+    private long toEpochNanos(long sensorTimestamp) {
+        long nowMs = System.currentTimeMillis();
+        if (sensorTimestamp > 100_000_000_000_000_000L) {
+            return sensorTimestamp;
+        }
+        if (sensorTimestamp > 100_000_000_000L
+                && Math.abs(sensorTimestamp - nowMs) < 7L * 24L * 60L * 60L * 1000L) {
+            return sensorTimestamp * 1_000_000L;
+        }
+        return sensorTimestamp + sensorToEpochOffsetNs;
     }
 
     private void stopSamsungPpg() {
@@ -325,7 +455,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
         try {
             PowerManager powerManager = getSystemService(PowerManager.class);
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ResearchLogger:Recording");
-            wakeLock.acquire(12 * 60 * 60 * 1000L);
+            wakeLock.acquire(24 * 60 * 60 * 1000L);
         } catch (Exception e) {
             sendError("Wake lock unavailable: " + clean(e));
         }

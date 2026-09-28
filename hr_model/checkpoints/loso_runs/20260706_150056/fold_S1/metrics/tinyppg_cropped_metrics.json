@@ -1,8 +1,0 @@
-{
-  "mae": 48.338499665260315,
-  "rmse": 48.38688244451088,
-  "bias": -48.338499665260315,
-  "mean_error": -48.338499665260315,
-  "n": 2,
-  "checkpoint_path": "C:\\Users\\user\\Desktop\\Grad Research\\hr_model\\checkpoints\\loso_runs\\20260706_150056\\fold_S1\\checkpoints\\tinyppg_cropped\\best_framework.pth"
-}
