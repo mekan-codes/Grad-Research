@@ -49,7 +49,7 @@ public final class MainActivity extends Activity {
                     intent.getLongExtra("ecg_count", 0L),
                     intent.getDoubleExtra("ecg_hz", 0.0)));
             status.setText("Status: " + intent.getStringExtra("status"));
-            folder.setText("Export: " + intent.getStringExtra("folder"));
+            folder.setText("Export destination: " + intent.getStringExtra("folder"));
         }
     };
 
@@ -131,12 +131,12 @@ public final class MainActivity extends Activity {
 
         LinearLayout events4 = row();
         events4.addView(button("Free living", () -> event("FREE_LIVING")));
-        events4.addView(button("Export path", () -> send(RecordingForegroundService.ACTION_EXPORT, null)));
+        events4.addView(button("Export saved sessions", () -> send(RecordingForegroundService.ACTION_EXPORT, null)));
         events4.addView(button("Custom", this::customEvent));
         root.addView(events4);
 
         status = addLine(root, "Status: Idle");
-        folder = addLine(root, "Export:");
+        folder = addLine(root, "Export destination: Internal storage/Download/ResearchLogger");
         return scroll;
     }
 
@@ -214,6 +214,9 @@ public final class MainActivity extends Activity {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             addIfMissing(permissions, Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            addIfMissing(permissions, Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
         if (!permissions.isEmpty()) {
             requestPermissions(permissions.toArray(new String[0]), 7);

@@ -41,3 +41,11 @@ Complete a short physical-device session containing at least one custom activity
 - Timestamps are monotonic and no inter-sample gap exceeds 1 second.
 
 Participant recruitment must not begin on the basis of a software build alone. A real phone-watch-H10 pilot must produce a PASS result first.
+
+## Where recordings go
+
+The phone app writes the live CSV files in its app-specific working folder, `Android/data/com.researchlogger/files/Documents/sessions/<session_id>/`. The watch keeps temporary durable PPG and IMU files under its own app storage until they transfer to the phone. Do not uninstall either app while a session or transfer is in progress.
+
+After Stop, the phone exports a ZIP containing the session CSV files, metadata, and any pilot audit into **My Files → Internal storage → Download → ResearchLogger**. Each session is one `<session_id>.zip` file. A late watch-file transfer updates that exported ZIP. In the phone app, **Export saved sessions** recreates or updates public ZIPs for older sessions; use it after updating the app if earlier recordings do not appear in `ResearchLogger`. Check the status line for export errors and verify the ZIP exists before deleting or reinstalling the app. The ZIP is a copy; the app-specific working files remain until the app is uninstalled or its storage is cleared.
+
+On the computer, copy the ZIPs to ignored `data/recordings/`, extract each into its own session folder, and run the `hr_research.custom_data audit` command before preparing training windows. `Data Sets/` was the old tracked repository location; new recordings belong in ignored `data/recordings/`.

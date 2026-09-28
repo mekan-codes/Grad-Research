@@ -19,6 +19,7 @@ import com.google.android.gms.wearable.Wearable;
 import com.researchlogger.phone.polar.PolarH10Recorder;
 import com.researchlogger.phone.storage.CsvSessionWriter;
 import com.researchlogger.phone.storage.CsvSessionWriter.SessionMetadata;
+import com.researchlogger.phone.storage.PublicSessionExporter;
 import com.researchlogger.phone.storage.SessionAudit;
 import com.researchlogger.phone.wear.WearCommandClient;
 import com.researchlogger.phone.wear.WearProtocol;
@@ -102,10 +103,19 @@ public final class RecordingForegroundService extends Service implements PolarH1
             service.io.execute(() -> {
                 service.statusText = "Received durable " + fileName + " (" + byteCount + " bytes)";
                 service.runAuditIfReady(sessionId);
+                service.exportClosedSession(sessionId);
                 service.broadcastState();
             });
         } else {
             runAuditIfReady(context, sessionId);
+            File folder = sessionFolder(context, sessionId);
+            if (new File(folder, ".session_closed").isFile()) {
+                try {
+                    PublicSessionExporter.exportSession(context, folder);
+                } catch (Exception ignored) {
+                    // The app-private copy remains available for Export saved sessions.
+                }
+            }
         }
     }
 
@@ -252,25 +262,54 @@ public final class RecordingForegroundService extends Service implements PolarH1
         validateAndWriteMetadata(stopNs);
         writer.flush();
         writer.close();
+        try {
+            new File(writer.getFolder(), ".session_closed").createNewFile();
+        } catch (Exception e) {
+            warn("Could not mark session closed: " + clean(e));
+        }
         runAuditIfReady(metadata.sessionId);
-        statusText = "Stopped: " + writer.getFolder().getAbsolutePath();
+        exportClosedSession(metadata.sessionId);
         stopForeground(STOP_FOREGROUND_REMOVE);
         broadcastState();
     }
 
     private void exportNow() {
-        if (writer == null || metadata == null) {
-            statusText = "Nothing to export";
-            broadcastState();
-            return;
+        int exported = 0;
+        int failed = 0;
+        try {
+            File base = PublicSessionExporter.privateSessionsFolder(this);
+            File[] sessions = base.listFiles(File::isDirectory);
+            if (sessions != null) {
+                for (File session : sessions) {
+                    if (recording && metadata != null
+                            && session.getName().equals(metadata.sessionId)) continue;
+                    try {
+                        PublicSessionExporter.exportSession(this, session);
+                        exported++;
+                    } catch (Exception e) {
+                        failed++;
+                        warn("Export failed for " + session.getName() + ": " + clean(e));
+                    }
+                }
+            }
+            statusText = "Exported " + exported + " session(s) to "
+                    + PublicSessionExporter.DISPLAY_FOLDER
+                    + (failed == 0 ? "" : "; " + failed + " failed");
+        } catch (Exception e) {
+            statusText = "Export failed: " + clean(e);
         }
-        if (recording) {
-            flushImuBuffer(64);
-            validateAndWriteMetadata(System.currentTimeMillis() * 1_000_000L);
-            writer.flush();
-        }
-        statusText = "Export folder: " + writer.getFolder().getAbsolutePath();
         broadcastState();
+    }
+
+    private void exportClosedSession(String sessionId) {
+        File folder = sessionFolder(this, sessionId);
+        if (!new File(folder, ".session_closed").isFile()) return;
+        try {
+            statusText = "Saved: " + PublicSessionExporter.exportSession(this, folder);
+        } catch (Exception e) {
+            warn("Public export failed: " + clean(e));
+            statusText = "Session kept in app storage; use Export saved sessions: " + clean(e);
+        }
     }
 
     private void writeEvent(String label) {
@@ -497,7 +536,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         intent.putExtra("ppg_hz", metadata == null ? 0.0 : metadata.ppgHz);
         intent.putExtra("imu_hz", metadata == null ? 0.0 : metadata.imuHz);
         intent.putExtra("ecg_hz", metadata == null ? 0.0 : metadata.ecgHz);
-        intent.putExtra("folder", writer == null ? "" : writer.getFolder().getAbsolutePath());
+        intent.putExtra("folder", PublicSessionExporter.DISPLAY_FOLDER);
         sendBroadcast(intent);
         pushStateToWatch(liveWatchStatus);
     }

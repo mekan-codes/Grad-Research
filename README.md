@@ -4,6 +4,8 @@ This repository contains a project-owned PPG heart rate estimator and the phone/
 
 Legacy model experiments, the superseded watch app, generated files, and bundled third-party TinyPPG code were removed from Git. The active collector remains in [The-app](The-app), including the current [data collection protocol](The-app/DATA_COLLECTION_PROTOCOL.md). Its local Android Studio settings and build outputs are ignored. Raw data, participant recordings, and checkpoints belong in ignored `data/` and `runs/`, not in Git.
 
+`data/` is the current **computer-side, Git-ignored** storage area. The former `Data Sets/` was a tracked legacy folder and is no longer used. On the phone, completed recordings are exported as ZIPs to **Internal storage/Download/ResearchLogger/**; this is separate from the computer's `data/` directory. Copy and extract those ZIPs into `data/recordings/` for analysis.
+
 Suggested local data layout:
 
 ```text
