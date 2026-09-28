@@ -18,6 +18,7 @@ public final class SessionAudit {
         public final StreamStats ecg;
         public final int markerCount;
         public final boolean nonzeroStreams;
+        public final boolean ppgSignalPresent;
         public final boolean ratesPlausible;
         public final boolean markersPresent;
         public final boolean synchronizationPlausible;
@@ -32,6 +33,9 @@ public final class SessionAudit {
             this.ecg = ecg;
             this.markerCount = markerCount;
             this.nonzeroStreams = ppg.rows > 0 && imu.rows > 0 && ecg.rows > 0;
+            this.ppgSignalPresent = ppg.rows > 0
+                    && ppg.nonzeroValueRows * 2L >= ppg.rows
+                    && ppg.maxValue > ppg.minValue;
             this.ratesPlausible = within(ppg.hz(), 20.0, 30.0)
                     && within(imu.hz(), 20.0, 30.0)
                     && within(ecg.hz(), 120.0, 140.0);
@@ -47,7 +51,7 @@ public final class SessionAudit {
                     && ppg.maxGapNs <= LARGE_GAP_NS
                     && imu.maxGapNs <= LARGE_GAP_NS
                     && ecg.maxGapNs <= LARGE_GAP_NS;
-            this.passed = nonzeroStreams && ratesPlausible && markersPresent
+            this.passed = nonzeroStreams && ppgSignalPresent && ratesPlausible && markersPresent
                     && synchronizationPlausible && finalTransferComplete && gapsAcceptable;
         }
 
@@ -56,7 +60,8 @@ public final class SessionAudit {
                     + String.format(Locale.US,
                     " | PPG %.2f Hz (%d), IMU %.2f Hz (%d), ECG %.2f Hz (%d), markers %d, transfer %s",
                     ppg.hz(), ppg.rows, imu.hz(), imu.rows, ecg.hz(), ecg.rows, markerCount,
-                    finalTransferComplete ? "complete" : "incomplete");
+                    finalTransferComplete ? "complete" : "incomplete")
+                    + (ppgSignalPresent ? "" : " | PPG signal flat or mostly zero");
         }
 
         public void writeJson(File file) throws IOException {
@@ -64,14 +69,16 @@ public final class SessionAudit {
                 writer.write("{\n");
                 writer.write("  \"pilot_passed\": " + passed + ",\n");
                 writer.write("  \"nonzero_ppg_imu_ecg\": " + nonzeroStreams + ",\n");
+                writer.write("  \"ppg_signal_present\": " + ppgSignalPresent + ",\n");
                 writer.write("  \"rates_plausible\": " + ratesPlausible + ",\n");
                 writer.write("  \"event_markers_present\": " + markersPresent + ",\n");
                 writer.write("  \"cross_device_synchronization_plausible\": " + synchronizationPlausible + ",\n");
                 writer.write("  \"final_watch_transfer_complete\": " + finalTransferComplete + ",\n");
                 writer.write("  \"no_large_or_nonmonotonic_gaps\": " + gapsAcceptable + ",\n");
                 writer.write(String.format(Locale.US,
-                        "  \"ppg\": {\"rows\": %d, \"effective_hz\": %.6f, \"max_gap_ms\": %.3f},\n",
-                        ppg.rows, ppg.hz(), ppg.maxGapNs / 1_000_000.0));
+                        "  \"ppg\": {\"rows\": %d, \"nonzero_rows\": %d, \"min\": %d, \"max\": %d, \"effective_hz\": %.6f, \"max_gap_ms\": %.3f},\n",
+                        ppg.rows, ppg.nonzeroValueRows, ppg.minValue, ppg.maxValue,
+                        ppg.hz(), ppg.maxGapNs / 1_000_000.0));
                 writer.write(String.format(Locale.US,
                         "  \"imu\": {\"rows\": %d, \"effective_hz\": %.6f, \"max_gap_ms\": %.3f},\n",
                         imu.rows, imu.hz(), imu.maxGapNs / 1_000_000.0));
@@ -90,6 +97,9 @@ public final class SessionAudit {
         public long lastNs = Long.MIN_VALUE;
         public long maxGapNs;
         public boolean monotonic = true;
+        public long nonzeroValueRows;
+        public long minValue = Long.MAX_VALUE;
+        public long maxValue = Long.MIN_VALUE;
 
         public double hz() {
             if (rows < 2 || lastNs <= firstNs) return 0.0;
@@ -98,18 +108,24 @@ public final class SessionAudit {
     }
 
     public static Result evaluate(File folder) throws IOException {
-        StreamStats ppg = scan(new File(folder, "watch_ppg.csv"));
-        StreamStats imu = scan(new File(folder, "watch_imu.csv"));
-        StreamStats ecg = scan(new File(folder, "polar_ecg.csv"));
+        StreamStats ppg = scan(new File(folder, "watch_ppg.csv"), true);
+        StreamStats imu = scan(new File(folder, "watch_imu.csv"), false);
+        StreamStats ecg = scan(new File(folder, "polar_ecg.csv"), false);
         int markerCount = countMarkers(new File(folder, "events.csv"));
         boolean transferred = new File(folder, ".watch_ppg_received").isFile()
                 && new File(folder, ".watch_imu_received").isFile();
         return new Result(ppg, imu, ecg, markerCount, transferred);
     }
 
-    private static StreamStats scan(File file) throws IOException {
+    private static StreamStats scan(File file, boolean inspectPpgValue) throws IOException {
         StreamStats result = new StreamStats();
-        if (!file.isFile()) return result;
+        if (!file.isFile()) {
+            if (inspectPpgValue) {
+                result.minValue = 0L;
+                result.maxValue = 0L;
+            }
+            return result;
+        }
         try (BufferedReader reader = new BufferedReader(new FileReader(file))) {
             reader.readLine();
             String line;
@@ -132,7 +148,27 @@ public final class SessionAudit {
                 previous = timestamp;
                 result.lastNs = timestamp;
                 result.rows++;
+                if (inspectPpgValue) {
+                    int secondComma = line.indexOf(',', comma + 1);
+                    if (secondComma > comma) {
+                        int nextComma = line.indexOf(',', secondComma + 1);
+                        String valueCell = nextComma < 0
+                                ? line.substring(secondComma + 1)
+                                : line.substring(secondComma + 1, nextComma);
+                        try {
+                            long value = Long.parseLong(valueCell.trim());
+                            if (value != 0L) result.nonzeroValueRows++;
+                            if (value < result.minValue) result.minValue = value;
+                            if (value > result.maxValue) result.maxValue = value;
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
             }
+        }
+        if (inspectPpgValue && result.rows == 0) {
+            result.minValue = 0L;
+            result.maxValue = 0L;
         }
         return result;
     }

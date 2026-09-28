@@ -52,6 +52,10 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private static final String CHANNEL_ID = "watch_recording";
     private static final int NOTIFICATION_ID = 43;
     private static final int ACCEL_PERIOD_US = 40_000;
+    private static final String ADDITIONAL_HEALTH_PERMISSION =
+            "com.samsung.android.hardware.sensormanager.permission.READ_ADDITIONAL_HEALTH_DATA";
+    private static final int PPG_ZERO_WARNING_SAMPLES = 50;
+    private static final int PPG_ZERO_RECONNECT_SAMPLES = 125;
 
     private final Object bufferLock = new Object();
     private final StringBuilder ppgRows = new StringBuilder();
@@ -65,7 +69,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private HealthTrackingService healthService;
     private HealthTracker ppgTracker;
     private PowerManager.WakeLock wakeLock;
-    private boolean recording;
+    private volatile boolean recording;
     private boolean stopping;
     private String sessionId;
     private long sessionStartEpochNs;
@@ -80,6 +84,11 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private volatile boolean samsungReconnectScheduled;
     private WatchSessionWriter sessionWriter;
     private volatile CountDownLatch ppgFlushLatch;
+    private long consecutiveZeroPpg;
+    private long nonzeroPpgCount;
+    private int lastGreenStatus = Integer.MIN_VALUE;
+    private boolean flatPpgWarningSent;
+    private volatile boolean useLegacyGreenTracker;
 
     public static Intent command(Context context, String action) {
         return new Intent(context, WatchRecordingService.class).setAction(action);
@@ -131,8 +140,11 @@ public final class WatchRecordingService extends Service implements SensorEventL
         if (recording) {
             return;
         }
-        if (checkSelfPermission(Manifest.permission.BODY_SENSORS) != PackageManager.PERMISSION_GRANTED) {
-            sendError("Watch BODY_SENSORS permission denied");
+        String ppgPermission = Build.VERSION.SDK_INT >= 36
+                ? ADDITIONAL_HEALTH_PERMISSION : Manifest.permission.BODY_SENSORS;
+        if (checkSelfPermission(ppgPermission) != PackageManager.PERMISSION_GRANTED) {
+            sendError("Watch PPG permission missing: " + ppgPermission
+                    + ". Open Research Logger on the watch and grant the sensor permission.");
             return;
         }
         sessionId = intent == null ? null : intent.getStringExtra(EXTRA_SESSION_ID);
@@ -154,6 +166,11 @@ public final class WatchRecordingService extends Service implements SensorEventL
         recording = true;
         stopping = false;
         ppgCount = 0L;
+        consecutiveZeroPpg = 0L;
+        nonzeroPpgCount = 0L;
+        lastGreenStatus = Integer.MIN_VALUE;
+        flatPpgWarningSent = false;
+        useLegacyGreenTracker = false;
         imuCount = 0L;
         lastPpgElapsedNs = 0L;
         lastImuElapsedNs = 0L;
@@ -235,13 +252,18 @@ public final class WatchRecordingService extends Service implements SensorEventL
                 public void onConnectionSuccess() {
                     try {
                         List<HealthTrackerType> supported = healthService.getTrackingCapability().getSupportHealthTrackerTypes();
-                        if (!supported.contains(HealthTrackerType.PPG_CONTINUOUS)) {
-                            sendError("Green PPG unavailable: PPG_CONTINUOUS is not supported on this watch");
+                        Log.i(TAG, "Supported Samsung trackers: " + supported);
+                        HealthTrackerType trackerType = useLegacyGreenTracker
+                                ? HealthTrackerType.PPG_GREEN : HealthTrackerType.PPG_CONTINUOUS;
+                        if (!supported.contains(trackerType)) {
+                            sendError("Green PPG unavailable: " + trackerType + " is not supported on this watch");
                             return;
                         }
-                        ppgTracker = healthService.getHealthTracker(
-                                HealthTrackerType.PPG_CONTINUOUS,
-                                Collections.singleton(PpgType.GREEN));
+                        ppgTracker = useLegacyGreenTracker
+                                ? healthService.getHealthTracker(HealthTrackerType.PPG_GREEN)
+                                : healthService.getHealthTracker(HealthTrackerType.PPG_CONTINUOUS,
+                                        Collections.singleton(PpgType.GREEN));
+                        Log.i(TAG, "Starting Samsung tracker " + trackerType);
                         ppgTracker.setEventListener(ppgListener);
                     } catch (Exception e) {
                         sendError("Green PPG unavailable: " + clean(e));
@@ -278,6 +300,20 @@ public final class WatchRecordingService extends Service implements SensorEventL
                     sendError("Green PPG unavailable in Samsung data point");
                     continue;
                 }
+                Integer greenStatus = readGreenStatus(point);
+                if (ppgCount == 0L) {
+                    Log.i(TAG, "First Samsung PPG sample: tracker="
+                            + (useLegacyGreenTracker ? "PPG_GREEN" : "PPG_CONTINUOUS")
+                            + ", green=" + green
+                            + ", status=" + (greenStatus == null ? "unavailable" : greenStatus));
+                }
+                if (greenStatus != null && greenStatus != lastGreenStatus) {
+                    lastGreenStatus = greenStatus;
+                    if (greenStatus != 0) {
+                        sendError("Samsung green PPG status " + greenStatus
+                                + " (sensor busy or unavailable)");
+                    }
+                }
                 long elapsedNs = ppgElapsedNs(point);
                 appendPpg(elapsedNs, green);
             }
@@ -297,11 +333,27 @@ public final class WatchRecordingService extends Service implements SensorEventL
     };
 
     private Integer readGreen(DataPoint point) {
+        Integer value = useLegacyGreenTracker
+                ? readPpgValue(point, ValueKey.PpgGreenSet.PPG_GREEN)
+                : readPpgValue(point, ValueKey.PpgSet.PPG_GREEN);
+        return value != null ? value : readPpgValue(point, useLegacyGreenTracker
+                ? ValueKey.PpgSet.PPG_GREEN : ValueKey.PpgGreenSet.PPG_GREEN);
+    }
+
+    private Integer readPpgValue(DataPoint point, ValueKey<Integer> key) {
         try {
-            return point.getValue(ValueKey.PpgSet.PPG_GREEN);
+            return point.getValue(key);
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private Integer readGreenStatus(DataPoint point) {
+        Integer value = useLegacyGreenTracker
+                ? readPpgValue(point, ValueKey.PpgGreenSet.STATUS)
+                : readPpgValue(point, ValueKey.PpgSet.GREEN_STATUS);
+        return value != null ? value : readPpgValue(point, useLegacyGreenTracker
+                ? ValueKey.PpgSet.GREEN_STATUS : ValueKey.PpgGreenSet.STATUS);
     }
 
     private long ppgElapsedNs(DataPoint point) {
@@ -332,6 +384,26 @@ public final class WatchRecordingService extends Service implements SensorEventL
             ppgCount++;
             if (ppgCount % 25L == 0L) {
                 flushBuffers();
+            }
+        }
+        if (green == 0) {
+            consecutiveZeroPpg++;
+            if (consecutiveZeroPpg >= PPG_ZERO_WARNING_SAMPLES && !flatPpgWarningSent) {
+                flatPpgWarningSent = true;
+                sendError("Watch green PPG is flat zero (Samsung status "
+                        + (lastGreenStatus == Integer.MIN_VALUE ? "unavailable" : lastGreenStatus)
+                        + "). Check wrist contact and watch sensor permissions.");
+            }
+            if (consecutiveZeroPpg >= PPG_ZERO_RECONNECT_SAMPLES && !useLegacyGreenTracker) {
+                useLegacyGreenTracker = true;
+                requestSamsungReconnect("Continuous green PPG remained zero; switching to PPG_GREEN");
+            }
+        } else {
+            nonzeroPpgCount++;
+            consecutiveZeroPpg = 0L;
+            if (flatPpgWarningSent) {
+                flatPpgWarningSent = false;
+                sendStatus("Green PPG signal recovered (" + nonzeroPpgCount + " nonzero samples)");
             }
         }
     }

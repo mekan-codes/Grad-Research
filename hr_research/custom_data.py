@@ -51,7 +51,7 @@ def audit_session(session: Path) -> dict:
                 "reasons": [f"Missing {name}" for name in missing]}
     metadata = json.loads((session / "metadata.json").read_text(encoding="utf-8"))
     ppg_t, ppg = stream(session / "watch_ppg.csv", ("ppg_green",))
-    imu_t, _ = stream(session / "watch_imu.csv", ("acc_x", "acc_y", "acc_z"))
+    imu_t, _ = stream(session / "watch_imu.csv", ("accel_x", "accel_y", "accel_z"))
     ecg_t, _ = stream(session / "polar_ecg.csv", ("ecg_uv",))
     streams = {"ppg": stream_stats(ppg_t), "imu": stream_stats(imu_t),
                "ecg": stream_stats(ecg_t)}
@@ -66,8 +66,11 @@ def audit_session(session: Path) -> dict:
             reasons.append(f"{name.upper()} timestamps are not strictly increasing")
         if streams[name]["max_gap_s"] is not None and streams[name]["max_gap_s"] > 1:
             reasons.append(f"{name.upper()} has a gap longer than 1 second")
+    ppg_nonzero_fraction = float(np.mean(ppg[:, 0] != 0)) if ppg.size else 0.0
     if ppg.size and np.ptp(ppg[:, 0]) < 1e-8:
         reasons.append("PPG is flat")
+    if ppg.size and ppg_nonzero_fraction < 0.5:
+        reasons.append("PPG is mostly zero")
     for name, low, high in (("ppg", 20, 30), ("imu", 20, 30), ("ecg", 120, 140)):
         rate = streams[name]["rate_hz"]
         if rate is not None and not low <= rate <= high:
@@ -84,7 +87,8 @@ def audit_session(session: Path) -> dict:
             "activity|marker|rest|walk|reading|typing|standing|recovery", case=False).any():
         reasons.append("No activity marker")
     return {"session": session.name, "ready": not reasons, "reasons": reasons,
-            "streams": streams, "overlap_s": overlap,
+            "streams": streams, "ppg_nonzero_fraction": ppg_nonzero_fraction,
+            "overlap_s": overlap,
             "event_count": len(events)}
 
 
@@ -156,6 +160,10 @@ def prepare_session(session: Path, subject_id: str, output: Path) -> dict:
         times = ppg_t[left:right]
         values = ppg[left:right, 0]
         if len(times) < WATCH_FS * 25 or np.diff(times).max(initial=0) > 200_000_000:
+            continue
+        # A tracker can emit zero ADC samples while the optical sensor warms up.
+        # Never interpolate those samples into a training window.
+        if np.any(values == 0):
             continue
         ecg_left, ecg_right = np.searchsorted(ecg_t, (start, stop))
         ecg_window_t = ecg_t[ecg_left:ecg_right]

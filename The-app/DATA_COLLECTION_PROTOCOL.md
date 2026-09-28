@@ -33,7 +33,8 @@ After `REST_2`, save the `FREE_LIVING` marker and let the participant continue o
 
 Complete a short physical-device session containing at least one custom activity marker. Stop the session, wait for both watch files to transfer, and press **Pilot check**. The application writes `pilot_validation.json` in the session folder and reports PASS only when all checks below succeed:
 
-- PPG, IMU, and ECG each contain nonzero samples.
+- PPG, IMU, and ECG each contain samples. Green PPG must also vary and be mostly nonzero; a 25 Hz stream of zeros fails.
+- Allow the watch's optical sensor to settle before the activity block. The collector can switch to the supported legacy green tracker if the continuous green stream stays at zero; zero samples are retained in the raw CSV for provenance and excluded from training windows.
 - Effective sampling rates are 20-30 Hz for PPG, 20-30 Hz for IMU, and 120-140 Hz for ECG.
 - At least one event marker is present.
 - The three streams overlap in time and their first timestamps differ by no more than 30 seconds.

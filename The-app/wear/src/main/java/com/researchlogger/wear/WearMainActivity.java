@@ -29,6 +29,8 @@ import java.util.Locale;
 
 /** Standalone watch-screen controls so a session can be run and monitored without the phone in hand. */
 public final class WearMainActivity extends Activity {
+    private static final String ADDITIONAL_HEALTH_PERMISSION =
+            "com.samsung.android.hardware.sensormanager.permission.READ_ADDITIONAL_HEALTH_DATA";
     private PhoneMessageClient phoneClient;
 
     private TextView phoneStatus;
@@ -206,9 +208,9 @@ public final class WearMainActivity extends Activity {
 
     private void requestNeededPermissions() {
         ArrayList<String> permissions = new ArrayList<>();
-        addIfMissing(permissions, Manifest.permission.BODY_SENSORS);
+        addIfMissing(permissions, Build.VERSION.SDK_INT >= 36
+                ? ADDITIONAL_HEALTH_PERMISSION : Manifest.permission.BODY_SENSORS);
         addIfMissing(permissions, Manifest.permission.ACTIVITY_RECOGNITION);
-        addIfMissing(permissions, "com.samsung.android.hardware.sensormanager.permission.READ_ADDITIONAL_HEALTH_DATA");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             addIfMissing(permissions, Manifest.permission.POST_NOTIFICATIONS);
         }

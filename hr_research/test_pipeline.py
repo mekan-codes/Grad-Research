@@ -110,7 +110,7 @@ def test_watch_session_path_and_missing_signal_gate(tmp_path):
     pd.DataFrame({"timestamp_ns": watch_ns, "elapsed_ms": watch_t*1000,
                   "ppg_green": ppg}).to_csv(session / "watch_ppg.csv", index=False)
     pd.DataFrame({"timestamp_ns": watch_ns, "elapsed_ms": watch_t*1000,
-                  "acc_x": 0, "acc_y": 0, "acc_z": 0}).to_csv(session / "watch_imu.csv", index=False)
+                  "accel_x": 0, "accel_y": 0, "accel_z": 0}).to_csv(session / "watch_imu.csv", index=False)
     pd.DataFrame({"timestamp_ns": ecg_ns, "elapsed_ms": ecg_t*1000,
                   "ecg_uv": ecg}).to_csv(session / "polar_ecg.csv", index=False)
     pd.DataFrame({"timestamp_ns": [base+1_000_000_000], "elapsed_ms": [1000],
@@ -123,6 +123,13 @@ def test_watch_session_path_and_missing_signal_gate(tmp_path):
     with np.load(output, allow_pickle=False) as data:
         assert data["x"].shape[1] == 750
         assert float(np.median(data["y"])) == pytest.approx(80, abs=2)
+    ppg[:5*25] = 0
+    pd.DataFrame({"timestamp_ns": watch_ns, "elapsed_ms": watch_t*1000,
+                  "ppg_green": ppg}).to_csv(session / "watch_ppg.csv", index=False)
+    warmup_output = tmp_path / "P001_warmup.npz"
+    prepare_session(session, "P001", warmup_output)
+    with np.load(warmup_output, allow_pickle=False) as data:
+        assert data["start_ns"].min() >= base + 15_000_000_000
     pd.DataFrame({"timestamp_ns": [], "elapsed_ms": [], "ppg_green": []}).to_csv(
         session / "watch_ppg.csv", index=False)
     assert not audit_session(session)["ready"]
