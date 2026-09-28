@@ -31,6 +31,7 @@ public final class MainActivity extends Activity {
     private TextView imu;
     private TextView ecg;
     private TextView status;
+    private TextView detail;
     private TextView folder;
 
     private final BroadcastReceiver stateReceiver = new BroadcastReceiver() {
@@ -48,7 +49,11 @@ public final class MainActivity extends Activity {
             ecg.setText(String.format(Locale.US, "ECG: %d samples, %.2f Hz",
                     intent.getLongExtra("ecg_count", 0L),
                     intent.getDoubleExtra("ecg_hz", 0.0)));
-            status.setText("Status: " + intent.getStringExtra("status"));
+            boolean recording = intent.getBooleanExtra("recording", false);
+            boolean stopping = intent.getBooleanExtra("stopping", false);
+            status.setText("Status: " + (stopping ? "Stopping"
+                    : recording ? "Recording" : "Not recording"));
+            detail.setText("Detail: " + intent.getStringExtra("status"));
             folder.setText("Export destination: " + intent.getStringExtra("folder"));
         }
     };
@@ -135,7 +140,8 @@ public final class MainActivity extends Activity {
         events4.addView(button("Custom", this::customEvent));
         root.addView(events4);
 
-        status = addLine(root, "Status: Idle");
+        status = addLine(root, "Status: Checking session");
+        detail = addLine(root, "Detail: Waiting for phone service");
         folder = addLine(root, "Export destination: Internal storage/Download/ResearchLogger");
         return scroll;
     }

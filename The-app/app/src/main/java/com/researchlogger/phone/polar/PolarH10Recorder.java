@@ -46,7 +46,7 @@ public final class PolarH10Recorder {
     private volatile CountDownLatch connectedLatch;
     private Disposable scanDisposable;
     private Disposable ecgDisposable;
-    private long sensorToEpochOffsetNs = Long.MIN_VALUE;
+    private final PolarTimestampAligner timestampAligner = new PolarTimestampAligner();
     private final ScheduledExecutorService recovery = Executors.newSingleThreadScheduledExecutor();
     private final AtomicBoolean streamStarting = new AtomicBoolean(false);
     private volatile boolean running;
@@ -172,7 +172,7 @@ public final class PolarH10Recorder {
     }
 
     public boolean start(Sink sink) {
-        sensorToEpochOffsetNs = Long.MIN_VALUE;
+        timestampAligner.reset();
         activeSink = sink;
         running = true;
         if (!connect(sink)) return false;
@@ -302,18 +302,18 @@ public final class PolarH10Recorder {
             }
         }
         long rawLast = rawTimestamps[rawTimestamps.length - 1];
-        if (rawLast > 0L && rawLast < 100_000_000_000_000_000L && sensorToEpochOffsetNs == Long.MIN_VALUE) {
-            sensorToEpochOffsetNs = System.currentTimeMillis() * 1_000_000L - rawLast;
+        long receivedNs = System.currentTimeMillis() * 1_000_000L;
+        if (timestampAligner.anchor(rawLast, receivedNs)
+                && timestampAligner.usesPhoneReceiptAnchor()) {
+            sink.onWarning("Polar sensor clock aligned to phone receipt time; Bluetooth delay limits exact ECG alignment");
         }
 
         for (int index = 0; index < samples.size(); index++) {
             Object sample = samples.get(index);
             int ecgUv = intOrZero(firstNonNull(call(sample, "getVoltage"), call(sample, "getEcg")));
             long timestampNs;
-            if (rawTimestamps[index] >= 100_000_000_000_000_000L) {
-                timestampNs = rawTimestamps[index];
-            } else if (rawTimestamps[index] > 0L && sensorToEpochOffsetNs != Long.MIN_VALUE) {
-                timestampNs = rawTimestamps[index] + sensorToEpochOffsetNs;
+            if (rawTimestamps[index] > 0L && rawLast > 0L) {
+                timestampNs = timestampAligner.toPhoneEpochNs(rawTimestamps[index]);
             } else {
                 timestampNs = System.currentTimeMillis() * 1_000_000L
                         - ((samples.size() - 1L - index) * ECG_INTERVAL_NS);

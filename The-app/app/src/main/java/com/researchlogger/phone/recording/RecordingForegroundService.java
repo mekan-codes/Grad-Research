@@ -12,6 +12,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.os.Environment;
+import android.util.Log;
 
 import com.google.android.gms.tasks.Tasks;
 import com.google.android.gms.wearable.Node;
@@ -52,6 +53,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     private static final int NOTIFICATION_ID = 42;
     private static final String CHANNEL_ID = "recording";
+    private static final String TAG = "ResearchLoggerSession";
     private static volatile RecordingForegroundService liveService;
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
@@ -63,7 +65,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private PolarH10Recorder polarRecorder;
     private CsvSessionWriter writer;
     private SessionMetadata metadata;
-    private boolean recording;
+    private volatile boolean recording;
     private boolean stopping;
     private long pendingStopNs;
     private long sessionStartNs;
@@ -83,7 +85,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private final Runnable stateTicker = new Runnable() {
         @Override
         public void run() {
-            broadcastState();
+            io.execute(RecordingForegroundService.this::broadcastState);
             if (recording) {
                 handler.postDelayed(this, 1000L);
             }
@@ -188,6 +190,8 @@ public final class RecordingForegroundService extends Service implements PolarH1
     @Override
     public void onDestroy() {
         liveService = null;
+        handler.removeCallbacks(stateTicker);
+        handler.removeCallbacks(stopTimeout);
         io.execute(this::closeActiveObjects);
         io.shutdownNow();
         wearCommandClient.shutdown();
@@ -213,6 +217,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
             clearCounters();
             recording = true;
             stopping = false;
+            Log.i(TAG, "Started " + sessionId);
             statusText = "Recording " + sessionId;
             startForeground(NOTIFICATION_ID, notification(statusText));
             writer.appendEvent(sessionStartNs, "start_recording", "start_recording");
@@ -241,6 +246,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         }
         pendingStopNs = System.currentTimeMillis() * 1_000_000L;
         stopping = true;
+        Log.i(TAG, "Stop requested " + (metadata == null ? "unknown" : metadata.sessionId));
         wearCommandClient.sendControl("stop", metadata == null ? "" : metadata.sessionId);
         polarRecorder.stop();
         writer.appendEvent(pendingStopNs, "stop_requested", "stop_requested");
@@ -255,6 +261,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         if (warning != null && !warning.isEmpty()) warn(warning);
         recording = false;
         stopping = false;
+        Log.i(TAG, "Stopped " + (metadata == null ? "unknown" : metadata.sessionId));
         handler.removeCallbacks(stopTimeout);
         long stopNs = pendingStopNs > 0L ? pendingStopNs : System.currentTimeMillis() * 1_000_000L;
         flushImuBuffer(Integer.MAX_VALUE);
@@ -281,6 +288,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
             File[] sessions = base.listFiles(File::isDirectory);
             if (sessions != null) {
                 for (File session : sessions) {
+                    if (!new File(session, ".session_closed").isFile()) continue;
                     if (recording && metadata != null
                             && session.getName().equals(metadata.sessionId)) continue;
                     try {
@@ -342,7 +350,8 @@ public final class RecordingForegroundService extends Service implements PolarH1
             }
             if (stopping) finishStop(null);
         }
-        broadcastState();
+        if (!WearProtocol.WATCH_PPG_BATCH.equals(path)
+                && !WearProtocol.WATCH_IMU_BATCH.equals(path)) broadcastState();
     }
 
     private void readWatchStatus(String payload) {
@@ -526,6 +535,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         Intent intent = new Intent(ACTION_STATE);
         intent.setPackage(getPackageName());
         intent.putExtra("recording", recording);
+        intent.putExtra("stopping", stopping);
         intent.putExtra("status", statusText);
         intent.putExtra("watch", liveWatchStatus);
         intent.putExtra("polar", polarStatus);
