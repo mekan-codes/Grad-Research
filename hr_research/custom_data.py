@@ -51,9 +51,11 @@ def audit_session(session: Path) -> dict:
                 "reasons": [f"Missing {name}" for name in missing]}
     metadata = json.loads((session / "metadata.json").read_text(encoding="utf-8"))
     ppg_t, ppg = stream(session / "watch_ppg.csv", ("ppg_green",))
+    valid_ppg = ppg[:, 0] != 0
+    signal_t = ppg_t[valid_ppg]
     imu_t, _ = stream(session / "watch_imu.csv", ("accel_x", "accel_y", "accel_z"))
     ecg_t, _ = stream(session / "polar_ecg.csv", ("ecg_uv",))
-    streams = {"ppg": stream_stats(ppg_t), "imu": stream_stats(imu_t),
+    streams = {"ppg": stream_stats(signal_t), "imu": stream_stats(imu_t),
                "ecg": stream_stats(ecg_t)}
     if metadata.get("ppg_channel") != "green":
         reasons.append("Metadata does not confirm the green PPG channel")
@@ -66,8 +68,8 @@ def audit_session(session: Path) -> dict:
             reasons.append(f"{name.upper()} timestamps are not strictly increasing")
         if streams[name]["max_gap_s"] is not None and streams[name]["max_gap_s"] > 1:
             reasons.append(f"{name.upper()} has a gap longer than 1 second")
-    ppg_nonzero_fraction = float(np.mean(ppg[:, 0] != 0)) if ppg.size else 0.0
-    if ppg.size and np.ptp(ppg[:, 0]) < 1e-8:
+    ppg_nonzero_fraction = float(np.mean(valid_ppg)) if ppg.size else 0.0
+    if signal_t.size and np.ptp(ppg[valid_ppg, 0]) < 1e-8:
         reasons.append("PPG is flat")
     if ppg.size and ppg_nonzero_fraction < 0.5:
         reasons.append("PPG is mostly zero")
@@ -76,9 +78,9 @@ def audit_session(session: Path) -> dict:
         if rate is not None and not low <= rate <= high:
             reasons.append(f"{name.upper()} effective rate {rate:.2f} Hz is outside {low}-{high}")
     overlap = 0.0
-    if len(ppg_t) and len(imu_t) and len(ecg_t):
-        overlap = max(0., (min(ppg_t[-1], imu_t[-1], ecg_t[-1]) -
-                           max(ppg_t[0], imu_t[0], ecg_t[0])) / 1e9)
+    if len(signal_t) and len(imu_t) and len(ecg_t):
+        overlap = max(0., (min(signal_t[-1], imu_t[-1], ecg_t[-1]) -
+                           max(signal_t[0], imu_t[0], ecg_t[0])) / 1e9)
     if overlap < WINDOW_SECONDS:
         reasons.append("Less than one 30-second interval overlaps across all streams")
     events = pd.read_csv(session / "events.csv")
@@ -87,7 +89,8 @@ def audit_session(session: Path) -> dict:
             "activity|marker|rest|walk|reading|typing|standing|recovery", case=False).any():
         reasons.append("No activity marker")
     return {"session": session.name, "ready": not reasons, "reasons": reasons,
-            "streams": streams, "ppg_nonzero_fraction": ppg_nonzero_fraction,
+            "streams": streams, "ppg_raw_samples": len(ppg_t),
+            "ppg_nonzero_fraction": ppg_nonzero_fraction,
             "overlap_s": overlap,
             "event_count": len(events)}
 

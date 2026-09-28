@@ -56,6 +56,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
             "com.samsung.android.hardware.sensormanager.permission.READ_ADDITIONAL_HEALTH_DATA";
     private static final int PPG_ZERO_WARNING_SAMPLES = 50;
     private static final int PPG_ZERO_RECONNECT_SAMPLES = 125;
+    private static final long PPG_STALL_MS = 30_000L;
 
     private final Object bufferLock = new Object();
     private final StringBuilder ppgRows = new StringBuilder();
@@ -291,6 +292,12 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private final HealthTracker.TrackerEventListener ppgListener = new HealthTracker.TrackerEventListener() {
         @Override
         public void onDataReceived(List<DataPoint> dataPoints) {
+            long callbackGapMs = SystemClock.elapsedRealtime() - lastPpgProgressMs;
+            if (!dataPoints.isEmpty() && callbackGapMs > 5_000L) {
+                Log.i(TAG, "Samsung PPG callback after " + callbackGapMs + " ms; batch="
+                        + dataPoints.size() + ", tracker="
+                        + (useLegacyGreenTracker ? "PPG_GREEN" : "PPG_CONTINUOUS"));
+            }
             for (DataPoint point : dataPoints) {
                 if (!recording) {
                     return;
@@ -390,9 +397,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
             consecutiveZeroPpg++;
             if (consecutiveZeroPpg >= PPG_ZERO_WARNING_SAMPLES && !flatPpgWarningSent) {
                 flatPpgWarningSent = true;
-                sendError("Watch green PPG is flat zero (Samsung status "
+                sendError("Watch green PPG is zero during sensor startup (Samsung status "
                         + (lastGreenStatus == Integer.MIN_VALUE ? "unavailable" : lastGreenStatus)
-                        + "). Check wrist contact and watch sensor permissions.");
+                        + "); attempting recovery.");
             }
             if (consecutiveZeroPpg >= PPG_ZERO_RECONNECT_SAMPLES && !useLegacyGreenTracker) {
                 useLegacyGreenTracker = true;
@@ -459,8 +466,8 @@ public final class WatchRecordingService extends Service implements SensorEventL
         }
         if (sessionWriter != null) sessionWriter.flush();
         if (recording && !stopping
-                && SystemClock.elapsedRealtime() - lastPpgProgressMs > 10_000L) {
-            requestSamsungReconnect("Green PPG data stalled for more than 10 seconds");
+                && SystemClock.elapsedRealtime() - lastPpgProgressMs > PPG_STALL_MS) {
+            requestSamsungReconnect("Green PPG data stalled for more than 30 seconds");
         }
     }
 

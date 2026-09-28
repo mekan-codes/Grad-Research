@@ -39,9 +39,10 @@ Complete a short physical-device session containing at least one custom activity
 - At least one event marker is present.
 - The three streams overlap in time and their first timestamps differ by no more than 30 seconds.
 - Both durable watch files were received by the phone.
-- Timestamps are monotonic and no inter-sample gap exceeds 1 second.
+- Timestamps are monotonic and no inter-sample gap exceeds 1 second after the first valid green PPG sample; a later zero or missing-sample dropout fails.
 
 Participant recruitment must not begin on the basis of a software build alone. A real phone-watch-H10 pilot must produce a PASS result first.
+PASS checks capture and timing, not HR accuracy or pulse quality. Review green PPG for clipping and motion artifacts, and review ECG R peaks before using the session as training evidence.
 
 ## Where recordings go
 

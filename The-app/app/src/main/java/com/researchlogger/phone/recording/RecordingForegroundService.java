@@ -30,6 +30,8 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -603,6 +605,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         try {
             SessionAudit.Result audit = SessionAudit.evaluate(folder);
             audit.writeJson(new File(folder, "pilot_validation.json"));
+            reconcileDurableWatchMetadata(folder, audit);
         } catch (Exception ignored) {
         }
     }
@@ -612,9 +615,37 @@ public final class RecordingForegroundService extends Service implements PolarH1
         try {
             SessionAudit.Result audit = SessionAudit.evaluate(folder);
             audit.writeJson(new File(folder, "pilot_validation.json"));
+            reconcileDurableWatchMetadata(folder, audit);
             statusText = "Pilot validation: " + audit.summary();
         } catch (Exception e) {
             statusText = "Pilot validation failed to run: " + clean(e);
+        }
+    }
+
+    private static void reconcileDurableWatchMetadata(File folder, SessionAudit.Result audit) {
+        File metadataFile = new File(folder, "metadata.json");
+        if (!metadataFile.isFile() || !audit.finalTransferComplete) return;
+        File temporary = new File(folder, ".metadata_reconciled.tmp");
+        try {
+            JSONObject json = new JSONObject(new String(
+                    Files.readAllBytes(metadataFile.toPath()), StandardCharsets.UTF_8));
+            JSONObject counts = json.optJSONObject("sample_counts");
+            JSONObject rates = json.optJSONObject("effective_hz");
+            JSONObject monotonic = json.optJSONObject("monotonic");
+            if (counts == null || rates == null || monotonic == null) return;
+            counts.put("watch_ppg", audit.ppg.rows);
+            counts.put("watch_imu", audit.imu.rows);
+            rates.put("watch_ppg", audit.ppg.hz());
+            rates.put("watch_imu", audit.imu.hz());
+            monotonic.put("watch_ppg", audit.ppg.monotonic);
+            monotonic.put("watch_imu", audit.imu.monotonic);
+            json.put("watch_counts_from_durable_files", true);
+            Files.write(temporary.toPath(),
+                    (json.toString(2) + "\n").getBytes(StandardCharsets.UTF_8));
+            Files.move(temporary.toPath(), metadataFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (Exception e) {
+            Log.e(TAG, "Could not reconcile metadata with durable watch files", e);
+            temporary.delete();
         }
     }
 

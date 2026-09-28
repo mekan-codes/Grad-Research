@@ -124,8 +124,10 @@ def test_watch_session_path_and_missing_signal_gate(tmp_path):
         assert data["x"].shape[1] == 750
         assert float(np.median(data["y"])) == pytest.approx(80, abs=2)
     ppg[:5*25] = 0
+    watch_ns[5*25:] += 2_500_000_000
     pd.DataFrame({"timestamp_ns": watch_ns, "elapsed_ms": watch_t*1000,
                   "ppg_green": ppg}).to_csv(session / "watch_ppg.csv", index=False)
+    assert audit_session(session)["ready"]
     warmup_output = tmp_path / "P001_warmup.npz"
     prepare_session(session, "P001", warmup_output)
     with np.load(warmup_output, allow_pickle=False) as data:

@@ -35,20 +35,20 @@ public final class SessionAudit {
             this.nonzeroStreams = ppg.rows > 0 && imu.rows > 0 && ecg.rows > 0;
             this.ppgSignalPresent = ppg.rows > 0
                     && ppg.nonzeroValueRows * 2L >= ppg.rows
-                    && ppg.maxValue > ppg.minValue;
-            this.ratesPlausible = within(ppg.hz(), 20.0, 30.0)
+                    && ppg.maxNonzeroValue > ppg.minNonzeroValue;
+            this.ratesPlausible = within(ppg.signalHz(), 20.0, 30.0)
                     && within(imu.hz(), 20.0, 30.0)
                     && within(ecg.hz(), 120.0, 140.0);
             this.markersPresent = markerCount > 0;
-            long latestStart = Math.max(ppg.firstNs, Math.max(imu.firstNs, ecg.firstNs));
-            long earliestEnd = Math.min(ppg.lastNs, Math.min(imu.lastNs, ecg.lastNs));
-            long earliestStart = Math.min(ppg.firstNs, Math.min(imu.firstNs, ecg.firstNs));
-            this.synchronizationPlausible = nonzeroStreams
+            long latestStart = Math.max(ppg.firstSignalNs, Math.max(imu.firstNs, ecg.firstNs));
+            long earliestEnd = Math.min(ppg.lastSignalNs, Math.min(imu.lastNs, ecg.lastNs));
+            long earliestStart = Math.min(ppg.firstSignalNs, Math.min(imu.firstNs, ecg.firstNs));
+            this.synchronizationPlausible = nonzeroStreams && ppg.nonzeroValueRows > 0
                     && earliestEnd > latestStart
                     && latestStart - earliestStart <= 30_000_000_000L;
             this.finalTransferComplete = finalTransferComplete;
             this.gapsAcceptable = ppg.monotonic && imu.monotonic && ecg.monotonic
-                    && ppg.maxGapNs <= LARGE_GAP_NS
+                    && ppg.maxSignalGapNs <= LARGE_GAP_NS
                     && imu.maxGapNs <= LARGE_GAP_NS
                     && ecg.maxGapNs <= LARGE_GAP_NS;
             this.passed = nonzeroStreams && ppgSignalPresent && ratesPlausible && markersPresent
@@ -59,7 +59,7 @@ public final class SessionAudit {
             return (passed ? "PASS" : "FAIL")
                     + String.format(Locale.US,
                     " | PPG %.2f Hz (%d), IMU %.2f Hz (%d), ECG %.2f Hz (%d), markers %d, transfer %s",
-                    ppg.hz(), ppg.rows, imu.hz(), imu.rows, ecg.hz(), ecg.rows, markerCount,
+                    ppg.signalHz(), ppg.rows, imu.hz(), imu.rows, ecg.hz(), ecg.rows, markerCount,
                     finalTransferComplete ? "complete" : "incomplete")
                     + (ppgSignalPresent ? "" : " | PPG signal flat or mostly zero");
         }
@@ -78,7 +78,7 @@ public final class SessionAudit {
                 writer.write(String.format(Locale.US,
                         "  \"ppg\": {\"rows\": %d, \"nonzero_rows\": %d, \"min\": %d, \"max\": %d, \"effective_hz\": %.6f, \"max_gap_ms\": %.3f},\n",
                         ppg.rows, ppg.nonzeroValueRows, ppg.minValue, ppg.maxValue,
-                        ppg.hz(), ppg.maxGapNs / 1_000_000.0));
+                        ppg.signalHz(), ppg.maxSignalGapNs / 1_000_000.0));
                 writer.write(String.format(Locale.US,
                         "  \"imu\": {\"rows\": %d, \"effective_hz\": %.6f, \"max_gap_ms\": %.3f},\n",
                         imu.rows, imu.hz(), imu.maxGapNs / 1_000_000.0));
@@ -100,10 +100,21 @@ public final class SessionAudit {
         public long nonzeroValueRows;
         public long minValue = Long.MAX_VALUE;
         public long maxValue = Long.MIN_VALUE;
+        public long minNonzeroValue = Long.MAX_VALUE;
+        public long maxNonzeroValue = Long.MIN_VALUE;
+        public long firstSignalNs = Long.MAX_VALUE;
+        public long lastSignalNs = Long.MIN_VALUE;
+        public long maxSignalGapNs;
 
         public double hz() {
             if (rows < 2 || lastNs <= firstNs) return 0.0;
             return (rows - 1L) * 1_000_000_000.0 / (lastNs - firstNs);
+        }
+
+        public double signalHz() {
+            if (nonzeroValueRows < 2 || lastSignalNs <= firstSignalNs) return 0.0;
+            return (nonzeroValueRows - 1L) * 1_000_000_000.0
+                    / (lastSignalNs - firstSignalNs);
         }
     }
 
@@ -157,7 +168,17 @@ public final class SessionAudit {
                                 : line.substring(secondComma + 1, nextComma);
                         try {
                             long value = Long.parseLong(valueCell.trim());
-                            if (value != 0L) result.nonzeroValueRows++;
+                            if (value != 0L) {
+                                if (result.nonzeroValueRows == 0L) result.firstSignalNs = timestamp;
+                                if (result.lastSignalNs != Long.MIN_VALUE) {
+                                    result.maxSignalGapNs = Math.max(result.maxSignalGapNs,
+                                            timestamp - result.lastSignalNs);
+                                }
+                                result.lastSignalNs = timestamp;
+                                result.nonzeroValueRows++;
+                                result.minNonzeroValue = Math.min(result.minNonzeroValue, value);
+                                result.maxNonzeroValue = Math.max(result.maxNonzeroValue, value);
+                            }
                             if (value < result.minValue) result.minValue = value;
                             if (value > result.maxValue) result.maxValue = value;
                         } catch (NumberFormatException ignored) {
