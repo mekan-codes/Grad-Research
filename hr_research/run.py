@@ -1,45 +1,47 @@
+"""Paper-aligned public experiment: prepare, detector-first framework, or raw control."""
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import random
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
 
-from .artifact import (detector_probabilities, load_detector, longest_clean_crop,
-                       train_detector)
-from .data import SUBJECTS, archive_subjects, load_subject, prepare_subject
-from .model import HeartRateCNN, spectral_baseline
+from .artifact import (accepted_crops, calibrate_detector, detector_probabilities,
+                       load_annotations, load_detector, segmentation_metrics, train_detector)
+from .data import (PREPROCESSING_VERSION, SUBJECTS, archive_subjects,
+                   load_subject, prepare_subject)
+from .model import MODEL_VERSION, spectral_baseline
+from .training import (device_for, fit_hr, metrics, predict, seed_everything,
+                       sha256_file, write_json)
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CACHE = ROOT / "data/cache64"
-DEFAULT_RUNS = ROOT / "runs"
+REPORT_SHA256 = "925b0f971db2336142fdd680dc03fec042d14c58914b920f72cadce10d63993e"
 
 
 def cache_for(fs: int) -> Path:
-    return DEFAULT_CACHE if fs == 64 else ROOT / "data/cache25"
+    return ROOT / "data" / f"cache{fs}"
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Strict subject-disjoint 64 Hz PPG-DaLiA experiment")
+    p = argparse.ArgumentParser(description="Compact PPG HR research aligned with the midterm report")
     sub = p.add_subparsers(dest="command", required=True)
-    prep = sub.add_parser("prepare", help="Build 64 Hz or 25 Hz subject caches from the raw archive")
-    prep.add_argument("--archive", type=Path, required=True,
-                      help="Local PPG-DaLiA archive.zip; kept outside this model-only repo")
-    prep.add_argument("--cache", type=Path, default=None)
+    prep = sub.add_parser("prepare", help="Prepare versioned subject caches from the raw PPG-DaLiA archive")
+    prep.add_argument("--archive", type=Path, required=True)
+    prep.add_argument("--cache", type=Path)
     prep.add_argument("--fs", type=int, choices=(25, 64), default=64)
     prep.add_argument("--subjects", default=",".join(SUBJECTS))
     prep.add_argument("--force", action="store_true")
-    run = sub.add_parser("loso", help="Train HR model and evaluate held-out subjects")
-    run.add_argument("--cache", type=Path, default=None)
+    run = sub.add_parser("loso", help="Train/evaluate subject-disjoint public-data folds")
+    run.add_argument("--experiment", choices=("framework", "raw"), default="framework",
+                     help="framework: detector first, then accepted-crop HR training; raw: preliminary control")
+    run.add_argument("--cache", type=Path)
     run.add_argument("--fs", type=int, choices=(25, 64), default=64)
-    run.add_argument("--output", type=Path, default=DEFAULT_RUNS / time.strftime("%Y%m%d_%H%M%S"))
+    run.add_argument("--output", type=Path,
+                     default=ROOT / "runs" / time.strftime("%Y%m%d_%H%M%S"))
     run.add_argument("--folds", default=",".join(SUBJECTS))
     run.add_argument("--epochs", type=int, default=40)
     run.add_argument("--patience", type=int, default=6)
@@ -47,296 +49,302 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--lr", type=float, default=1e-3)
     run.add_argument("--seed", type=int, default=42)
     run.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    run.add_argument("--max-train-windows", type=int, default=None,
-                     help="Debug-only cap; marks results non-final")
-    run.add_argument("--max-eval-windows", type=int, default=None,
-                     help="Debug-only cap; marks results non-final")
-    run.add_argument("--artifact-annotations", type=Path, default=None,
-                     help="Directory with subject-provenanced S*.npz artifact masks")
-    run.add_argument("--tinyppg-model-file", type=Path, default=None,
-                     help="External cited TinyPPG model.py; required with artifact annotations")
+    run.add_argument("--threads", type=int, default=2)
+    run.add_argument("--development", action="store_true", help="Explicitly mark a development run, even if uncapped")
+    run.add_argument("--max-train-windows", type=int, help="Development-only HR training cap")
+    run.add_argument("--max-eval-windows", type=int, help="Development-only validation/test cap")
+    run.add_argument("--artifact-annotations", type=Path,
+                     help="S1-S15 artifact masks and annotation_manifest.json with source/review provenance")
+    run.add_argument("--tinyppg-model-file", type=Path, help="Separately attributed author TinyPPG model.py")
     run.add_argument("--artifact-epochs", type=int, default=30)
     run.add_argument("--artifact-batch-size", type=int, default=16)
+    run.add_argument("--min-validation-coverage", type=float, default=0.5,
+                     help="Predeclared acceptance constraint; justify it before confirmatory runs")
     return p
 
 
 def chosen_subjects(value: str) -> list[str]:
     subjects = [s.strip().upper() for s in value.split(",") if s.strip()]
-    if len(subjects) != len(set(subjects)) or not subjects or not set(subjects) <= set(SUBJECTS):
+    if not subjects or len(subjects) != len(set(subjects)) or not set(subjects) <= set(SUBJECTS):
         raise ValueError(f"Invalid subject list: {value}")
     return subjects
 
 
-def device_for(name: str) -> torch.device:
-    if name == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA requested but unavailable")
-    return torch.device("cuda" if name == "cuda" or (name == "auto" and torch.cuda.is_available()) else "cpu")
-
-
-def prepare(args: argparse.Namespace) -> None:
+def prepare(args) -> None:
     args.cache = args.cache or cache_for(args.fs)
     members = archive_subjects(args.archive)
     requested = chosen_subjects(args.subjects)
-    missing = set(requested) - set(members)
-    if missing:
-        raise ValueError(f"Archive lacks subjects: {sorted(missing)}")
-    rows = []
+    if set(requested) - set(members):
+        raise ValueError(f"Archive lacks subjects: {set(requested) - set(members)}")
+    archive_hash = sha256_file(args.archive)
+    manifest_path = args.cache / "prepare_manifest.json"
+    previous = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.exists() else {}
+    if previous and previous.get("archive_sha256") != archive_hash:
+        raise ValueError("Cache belongs to a different archive; select a new cache directory")
+    rows = {row["subject"]: row for row in previous.get("subjects", [])}
     for subject in requested:
-        dest = args.cache / f"{subject}.npz"
-        if dest.exists() and not args.force:
-            print(f"{subject}: cached at {dest}", flush=True)
-            continue
-        row = prepare_subject(args.archive, members[subject], dest, fs=args.fs)
-        rows.append(row)
-        print(row, flush=True)
-    if rows:
-        args.cache.mkdir(parents=True, exist_ok=True)
-        (args.cache / "last_prepare.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        output = args.cache / f"{subject}.npz"
+        if output.exists() and not args.force:
+            load_subject(output, expected_fs=args.fs)
+            with np.load(output, allow_pickle=False) as cached:
+                if str(cached["archive_sha256"].item()) != archive_hash:
+                    raise ValueError(f"{subject}: archive fingerprint differs")
+            if subject not in rows:
+                raise ValueError("Cache manifest missing; rebuild with --force")
+            print(f"{subject}: verified cache", flush=True)
+        else:
+            rows[subject] = prepare_subject(args.archive, members[subject], output,
+                                            fs=args.fs, archive_sha256=archive_hash)
+            print(rows[subject], flush=True)
+        rows[subject]["cache_sha256"] = sha256_file(output)
+        write_json(manifest_path, {"archive": str(args.archive.resolve()), "archive_sha256": archive_hash,
+                                  "preprocessing_version": PREPROCESSING_VERSION, "fs": args.fs,
+                                  "subjects": list(rows.values())})
 
 
 def holdout_split(test_subject: str) -> tuple[list[str], str]:
-    """One validation subject is chosen deterministically within each test fold."""
-    index = SUBJECTS.index(test_subject)
-    val_subject = SUBJECTS[(index + 1) % len(SUBJECTS)]
-    train_subjects = [s for s in SUBJECTS if s not in (test_subject, val_subject)]
-    return train_subjects, val_subject
+    validation = SUBJECTS[(SUBJECTS.index(test_subject) + 1) % len(SUBJECTS)]
+    return [s for s in SUBJECTS if s not in (test_subject, validation)], validation
 
 
-def combine(cache: Path, subjects: list[str], fs: int = 64) -> tuple[np.ndarray, np.ndarray]:
+def combine(cache: Path, subjects: list[str], fs: int = 64):
     records = [load_subject(cache / f"{s}.npz", expected_fs=fs) for s in subjects]
     return np.concatenate([r[0] for r in records]), np.concatenate([r[1] for r in records])
 
 
-def verify_annotation_alignment(annotation_dir: Path, cache: Path) -> None:
-    """The artifact masks must describe the exact HR windows in each subject cache."""
+def verify_annotation_alignment(annotation_dir: Path, cache: Path) -> dict:
+    manifest_path = annotation_dir / "annotation_manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError("Artifact masks need annotation_manifest.json; subject names alone do not establish provenance")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if (manifest.get("fs") != 64 or manifest.get("mask_polarity") != "1=artifact" or
+            manifest.get("preprocessing_version") != PREPROCESSING_VERSION or
+            not manifest.get("annotation_source") or not manifest.get("labeling_method") or
+            manifest.get("alignment_reviewed") is not True):
+        raise ValueError("Artifact provenance must identify source, labeling method, reviewed alignment, rate and mask polarity")
+    hashes = manifest.get("subject_sha256", {})
     for subject in SUBJECTS:
-        prepared, _, _ = load_subject(cache / f"{subject}.npz", expected_fs=64)
-        with np.load(annotation_dir / f"{subject}.npz", allow_pickle=False) as data:
-            annotated = np.asarray(data["x"], dtype=np.float32)
+        path = annotation_dir / f"{subject}.npz"
+        if not path.is_file() or hashes.get(subject) != sha256_file(path):
+            raise ValueError(f"{subject}: missing or changed artifact annotation file")
+        prepared, _, starts = load_subject(cache / f"{subject}.npz", expected_fs=64)
+        with np.load(path, allow_pickle=False) as data:
+            annotated = np.asarray(data["x"], np.float32)
             mask = np.asarray(data["artifact_mask"])
             subject_id = str(data["subject_id"].item())
-            sampling_rate = int(data["fs"].item())
-        if subject_id != subject or sampling_rate != 64:
+            fs = int(data["fs"].item())
+            annotation_starts = data["start_s"] if "start_s" in data else None
+        if subject_id != subject or fs != 64:
             raise ValueError(f"{subject}: artifact annotations have wrong subject or sample rate")
-        if annotated.shape != prepared.shape or mask.shape != prepared.shape:
-            raise ValueError(f"{subject}: artifact masks must cover every prepared HR window")
-        if not np.array_equal(annotated, prepared):
+        if (annotated.ndim != 2 or annotated.shape[1] != 1920 or not len(annotated) or
+                mask.shape != annotated.shape):
+            raise ValueError(f"{subject}: annotations need nonempty 1,920-sample windows and matching masks")
+        if (annotation_starts is None or annotation_starts.shape != (len(annotated),) or
+                not np.isfinite(annotation_starts).all() or np.any(np.diff(annotation_starts) <= 0)):
+            raise ValueError(f"{subject}: artifact window timestamps differ")
+        indices = np.searchsorted(starts, annotation_starts)
+        if np.any(indices >= len(starts)) or not np.array_equal(starts[indices], annotation_starts):
+            raise ValueError(f"{subject}: artifact timestamps do not identify prepared windows")
+        if not np.array_equal(annotated, prepared[indices]):
             raise ValueError(f"{subject}: artifact and HR windows differ; shared input contract failed")
+        if not np.isfinite(annotated).all() or not np.isin(mask, [0, 1]).all():
+            raise ValueError(f"{subject}: annotation data must be finite with binary artifact masks")
+    return manifest
 
 
-def cap_windows(x: np.ndarray, y: np.ndarray, n: int | None, seed: int) -> tuple[np.ndarray, np.ndarray]:
-    if n is None or len(x) <= n:
-        return x, y
-    if n <= 0:
-        raise ValueError("Window cap must be positive")
-    indices = np.sort(np.random.default_rng(seed).choice(len(x), n, replace=False))
-    return x[indices], y[indices]
+def cap_windows(x, y, count: int | None, seed: int):
+    indices = np.arange(len(x))
+    if count is not None:
+        if count <= 0:
+            raise ValueError("Window caps must be positive")
+        if len(x) > count:
+            indices = np.sort(np.random.default_rng(seed).choice(len(x), count, replace=False))
+    return x[indices], y[indices], indices
 
 
-def predict(model: HeartRateCNN, x: np.ndarray, batch_size: int,
-            device: torch.device) -> np.ndarray:
-    model.eval()
-    out = []
-    with torch.inference_mode():
-        for start in range(0, len(x), batch_size):
-            out.extend(model(torch.from_numpy(x[start:start+batch_size]).to(device)).cpu().numpy().tolist())
-    return np.asarray(out, dtype=np.float64)
+def cleaned_predictions(model, x, probabilities, threshold, min_seconds, device, fs=64, batch_size=64):
+    crops, indices, bounds = accepted_crops(x, probabilities, threshold, min_seconds, fs)
+    result = np.full(len(x), np.nan)
+    result[indices] = predict(model, crops, batch_size, device)
+    return result, indices, bounds
 
 
-def fit_hr(x_train: np.ndarray, y_train: np.ndarray, x_val: np.ndarray, y_val: np.ndarray,
-           args: argparse.Namespace, device: torch.device, checkpoint: Path,
-           initial_checkpoint: Path | None = None) -> tuple[HeartRateCNN, list[dict]]:
-    model = HeartRateCNN().to(device)
-    if initial_checkpoint is not None:
-        initial = torch.load(initial_checkpoint, map_location="cpu", weights_only=True)
-        if initial.get("fs") != args.fs or initial.get("dataset") != "ppg_dalia":
-            raise ValueError("Watch transfer requires a PPG-DaLiA checkpoint trained at 25 Hz")
-        model.load_state_dict(initial["model_state"], strict=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    loader = DataLoader(TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train)),
-                        batch_size=args.batch_size, shuffle=True,
-                        generator=torch.Generator().manual_seed(args.seed))
-    best, wait, history = float("inf"), 0, []
-    for epoch in range(1, args.epochs + 1):
-        model.train()
-        total = 0.0
-        for x, y in loader:
-            x, y = x.to(device), y.to(device)
-            optimizer.zero_grad(set_to_none=True)
-            loss = model.training_loss(x, y)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-            optimizer.step()
-            total += float(loss.detach()) * len(x)
-        val_mae = metrics(y_val, predict(model, x_val, args.batch_size, device))["mae"]
-        row = {"epoch": epoch, "train_loss": total / len(x_train), "val_mae": val_mae}
-        history.append(row)
-        print(f"HR epoch {epoch}: {row}", flush=True)
-        if val_mae < best - 1e-4:
-            best, wait = val_mae, 0
-            checkpoint.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({"model_state": model.state_dict(), "fs": args.fs,
-                        "dataset": getattr(args, "dataset", "ppg_dalia"),
-                        "model_name": "PulseBlockHeartRateCNN", "best_epoch": epoch,
-                        "validation_mae": best}, checkpoint)
-        else:
-            wait += 1
-            if wait >= args.patience:
-                break
-    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True)["model_state"])
-    model.eval()
-    return model, history
-
-
-def metrics(y: np.ndarray, prediction: np.ndarray) -> dict:
-    if len(y) == 0:
-        return {"n": 0, "mae": None, "rmse": None, "bias": None}
-    error = np.asarray(prediction, np.float64) - np.asarray(y, np.float64)
-    return {"n": len(error), "mae": float(np.mean(np.abs(error))),
-            "rmse": float(np.sqrt(np.mean(error**2))), "bias": float(np.mean(error))}
-
-
-def cleaned_predictions(model: HeartRateCNN, x: np.ndarray, probabilities: np.ndarray,
-                        threshold: float, min_seconds: int, device: torch.device,
-                        fs: int = 64) -> np.ndarray:
-    result = np.full(len(x), np.nan, np.float64)
-    model.eval()
-    with torch.inference_mode():
-        for i, (signal, probability) in enumerate(zip(x, probabilities)):
-            crop = longest_clean_crop(signal, probability, threshold, min_seconds, fs=fs)
-            if crop is not None:
-                tensor = torch.from_numpy(np.asarray(crop, np.float32))[None].to(device)
-                result[i] = float(model(tensor).item())
+def macro_metrics(rows: list[dict], key: str) -> dict:
+    eligible = [row[key] for row in rows if row[key]["n"]]
+    result = {"subjects_with_predictions": len(eligible), "subjects_total": len(rows)}
+    for metric in ("mae", "rmse", "bias"):
+        values = [row[metric] for row in eligible]
+        result[f"subject_mean_{metric}"] = float(np.mean(values)) if values else None
+        result[f"subject_std_{metric}"] = float(np.std(values)) if values else None
     return result
 
 
-def calibrate(model: HeartRateCNN, detector, x_val: np.ndarray, y_val: np.ndarray,
-              batch_size: int, device: torch.device, fs: int = 64) -> dict:
-    probabilities = detector_probabilities(detector, x_val, device, batch_size)
-    candidates = []
-    for threshold in (0.3, 0.5, 0.7, 0.9, 0.95):
-        for min_seconds in (8, 12, 16):
-            pred = cleaned_predictions(model, x_val, probabilities, threshold, min_seconds,
-                                       device, fs=fs)
-            accepted = np.isfinite(pred)
-            score = metrics(y_val[accepted], pred[accepted])
-            candidates.append({"threshold": threshold, "min_clean_seconds": min_seconds,
-                               "coverage": float(np.mean(accepted)), "mae": score["mae"]})
-    viable = [c for c in candidates if c["coverage"] >= 0.5]
-    if not viable:
-        raise ValueError("No artifact threshold reached 50% validation coverage; detector is unsuitable")
-    selected = min(viable, key=lambda c: (c["mae"], -c["coverage"], c["threshold"]))
-    return {"selected": selected, "candidates": candidates,
-            "rule": "lowest validation MAE subject to at least 50% validation coverage"}
-
-
-def run_fold(test_subject: str, args: argparse.Namespace, device: torch.device) -> dict:
+def run_fold(test_subject: str, args, device: torch.device) -> dict:
     train_subjects, val_subject = holdout_split(test_subject)
-    fold_dir = args.output / f"fold_{test_subject}"
-    fold_dir.mkdir(parents=True, exist_ok=True)
+    fold = args.output / f"fold_{test_subject}"
+    fold.mkdir(parents=True, exist_ok=False)
     x_train, y_train = combine(args.cache, train_subjects, args.fs)
     x_val, y_val = combine(args.cache, [val_subject], args.fs)
     x_test, y_test = combine(args.cache, [test_subject], args.fs)
-    x_train, y_train = cap_windows(x_train, y_train, args.max_train_windows, args.seed)
-    x_val, y_val = cap_windows(x_val, y_val, args.max_eval_windows, args.seed+1)
-    x_test, y_test = cap_windows(x_test, y_test, args.max_eval_windows, args.seed+2)
-    model, history = fit_hr(x_train, y_train, x_val, y_val, args, device, fold_dir / "hr_best.pt")
-    (fold_dir / "hr_history.json").write_text(json.dumps(history, indent=2))
-    started = time.perf_counter()
-    raw = predict(model, x_test, args.batch_size, device)
-    inference_ms = 1000 * (time.perf_counter() - started) / len(x_test)
-    spectral = np.asarray([spectral_baseline(x, fs=args.fs) for x in x_test])
-    row = {"test_subject": test_subject, "val_subject": val_subject,
-           "train_subjects": train_subjects, "train_windows": len(x_train),
-           "val_windows": len(x_val), "test_windows": len(x_test),
-           "raw": metrics(y_test, raw),
-           "spectral_comparator": metrics(y_test, spectral),
-           "hr_parameters": sum(p.numel() for p in model.parameters()),
-           "cnn_inference_ms_per_window": inference_ms,
-           "status": "debug" if args.max_train_windows or args.max_eval_windows else "complete"}
-    predictions = [{"subject": test_subject, "index": i, "target_bpm": float(y),
-                    "raw_bpm": float(r), "spectral_bpm": float(s)}
-                   for i, (y, r, s) in enumerate(zip(y_test, raw, spectral))]
-    if args.artifact_annotations is not None:
-        detector_path = fold_dir / "artifact_best.pt"
+    x_train, y_train, _ = cap_windows(x_train, y_train, args.max_train_windows, args.seed)
+    x_val, y_val, _ = cap_windows(x_val, y_val, args.max_eval_windows, args.seed + 1)
+    x_test, y_test, test_indices = cap_windows(x_test, y_test, args.max_eval_windows, args.seed + 2)
+    provenance = {"train_subjects": train_subjects, "validation_subject": val_subject,
+                  "test_subject": test_subject, "experiment": args.experiment,
+                  "preprocessing_version": PREPROCESSING_VERSION,
+                  "target": "unchanged 30-second window ECG-label median"}
+    detector, selected = None, None
+    train_input, train_target, val_input, val_target = x_train, y_train, x_val, y_val
+    if args.experiment == "framework":
+        # All detector fitting/calibration precedes HR fitting. Held-out data is not used here.
+        detector_path = fold / "artifact_best.pt"
         train_detector(args.artifact_annotations, train_subjects, val_subject, detector_path,
                        args.artifact_epochs, args.artifact_batch_size, device, args.seed,
                        args.tinyppg_model_file)
         detector = load_detector(detector_path, test_subject, device, args.tinyppg_model_file)
-        calibration = calibrate(model, detector, x_val, y_val, args.batch_size, device)
-        (fold_dir / "artifact_calibration.json").write_text(json.dumps(calibration, indent=2))
+        annotated_val, masks_val = load_annotations(args.artifact_annotations, [val_subject])
+        annotation_probabilities = detector_probabilities(detector, annotated_val, device, args.batch_size)
+        val_probabilities = detector_probabilities(detector, x_val, device, args.batch_size)
+        calibration = calibrate_detector(annotated_val, masks_val, annotation_probabilities,
+                                         args.min_validation_coverage, args.fs)
+        calibration["scope"] = "reviewed annotated validation windows; HR validation uses eligible accepted windows"
+        write_json(fold / "artifact_calibration.json", calibration)
         selected = calibration["selected"]
+        train_probabilities = detector_probabilities(detector, x_train, device, args.batch_size)
+        train_input, train_indices, _ = accepted_crops(x_train, train_probabilities,
+                                                     selected["threshold"], selected["min_clean_seconds"], args.fs)
+        val_input, accepted_val, _ = accepted_crops(x_val, val_probabilities,
+                                                  selected["threshold"], selected["min_clean_seconds"], args.fs)
+        train_target, val_target = y_train[train_indices], y_val[accepted_val]
+        provenance.update({"acceptance": selected, "detector_checkpoint_sha256": sha256_file(detector_path),
+                           "detector_frozen_before_hr": all(not p.requires_grad for p in detector.parameters())})
+        if not provenance["detector_frozen_before_hr"]:
+            raise ValueError("TinyPPG must be frozen before HR training")
+    model, history = fit_hr(train_input, train_target, val_input, val_target, args, device,
+                            fold / "hr_best.pt", provenance=provenance)
+    write_json(fold / "hr_history.json", history)
+    # Warm up, then time completed device work; timing includes batch collation/transfers.
+    predict(model, x_test[:min(len(x_test), args.batch_size)], args.batch_size, device)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    started = time.perf_counter()
+    raw = predict(model, x_test, args.batch_size, device)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+    raw_ms = (time.perf_counter() - started) * 1000 / len(x_test)
+    spectral = np.asarray([spectral_baseline(x, args.fs) for x in x_test])
+    row = {**provenance, "train_windows_eligible": len(x_train), "train_windows_used": len(train_input),
+           "validation_windows_eligible": len(x_val), "validation_windows_used": len(val_input),
+           "test_windows": len(x_test), "raw": metrics(y_test, raw),
+           "spectral_comparator": metrics(y_test, spectral), "model_version": MODEL_VERSION,
+           "hr_parameters": sum(p.numel() for p in model.parameters()),
+           "raw_inference_ms_per_window": raw_ms,
+           "status": "development" if args.development or args.max_train_windows or args.max_eval_windows else "complete"}
+    cleaned = np.full(len(x_test), np.nan)
+    crop_bounds = {}
+    if detector is not None:
+        started = time.perf_counter()
         probabilities = detector_probabilities(detector, x_test, device, args.batch_size)
-        cleaned = cleaned_predictions(model, x_test, probabilities, selected["threshold"],
-                                      selected["min_clean_seconds"], device)
-        accepted = np.isfinite(cleaned)
-        row["artifact"] = {"coverage": float(np.mean(accepted)),
-                           "accepted": int(accepted.sum()), "rejected": int((~accepted).sum()),
-                           "raw_on_accepted": metrics(y_test[accepted], raw[accepted]),
-                           "cleaned_on_accepted": metrics(y_test[accepted], cleaned[accepted]),
-                           "calibration": selected,
-                           "detector_parameters": sum(p.numel() for p in detector.parameters())}
-        for record, estimate, keep in zip(predictions, cleaned, accepted):
-            record["accepted"] = bool(keep)
-            record["cleaned_bpm"] = float(estimate) if keep else ""
-    with (fold_dir / "predictions.csv").open("w", newline="", encoding="utf-8") as handle:
+        cleaned, accepted, bounds = cleaned_predictions(model, x_test, probabilities,
+            selected["threshold"], selected["min_clean_seconds"], device, args.fs, args.batch_size)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        framework_ms = (time.perf_counter() - started) * 1000 / len(x_test)
+        annotated_test, masks_test = load_annotations(args.artifact_annotations, [test_subject])
+        annotation_test_probabilities = detector_probabilities(detector, annotated_test, device, args.batch_size)
+        row.update({"raw_on_accepted": metrics(y_test[accepted], raw[accepted]),
+                    "cleaned_on_accepted": metrics(y_test[accepted], cleaned[accepted]),
+                    "coverage": len(accepted) / len(x_test), "accepted": len(accepted),
+                    "rejected": len(x_test) - len(accepted),
+                    "retained_sample_fraction": sum(right-left for left, right in bounds) / x_test.size,
+                    "segmentation": segmentation_metrics(masks_test, annotation_test_probabilities, selected["threshold"]),
+                    "segmentation_annotated_windows": len(annotated_test),
+                    "segmentation_scope": "reviewed annotated held-out windows; HR/coverage use all eligible test windows",
+                    "detector_parameters": sum(p.numel() for p in detector.parameters()),
+                    "framework_inference_ms_per_window": framework_ms})
+        crop_bounds = dict(zip(accepted.tolist(), bounds))
+    _, _, starts = load_subject(args.cache / f"{test_subject}.npz", args.fs)
+    predictions = []
+    for i, (target, estimate, comparator) in enumerate(zip(y_test, raw, spectral)):
+        left, right = crop_bounds.get(i, (None, None))
+        predictions.append({"subject": test_subject, "window_index": int(test_indices[i]),
+                            "window_start_s": float(starts[test_indices[i]]), "target_bpm": float(target),
+                            "raw_bpm": float(estimate), "spectral_bpm": float(comparator),
+                            "accepted": i in crop_bounds, "cleaned_bpm": float(cleaned[i]) if i in crop_bounds else "",
+                            "crop_start_s": left / args.fs if left is not None else "",
+                            "crop_end_s": right / args.fs if right is not None else ""})
+    with (fold / "predictions.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=predictions[0].keys())
         writer.writeheader()
         writer.writerows(predictions)
-    (fold_dir / "metrics.json").write_text(json.dumps(row, indent=2))
+    write_json(fold / "metrics.json", row)
     return row
 
 
-def loso(args: argparse.Namespace) -> None:
+def loso(args) -> None:
     args.cache = args.cache or cache_for(args.fs)
-    if args.epochs <= 0 or args.patience <= 0 or args.batch_size <= 0:
-        raise ValueError("Epochs, patience, and batch size must be positive")
-    folds = chosen_subjects(args.folds)
-    missing = [s for s in SUBJECTS if not (args.cache / f"{s}.npz").is_file()]
-    if missing:
-        raise FileNotFoundError(f"Prepare all 15 subject caches first; missing {missing}")
-    if args.artifact_annotations is not None:
-        if args.tinyppg_model_file is None or not args.tinyppg_model_file.is_file():
-            raise FileNotFoundError("Provide an external TinyPPG model.py with --tinyppg-model-file")
+    if min(args.epochs, args.patience, args.batch_size, args.threads) <= 0 or args.lr <= 0:
+        raise ValueError("Training settings must be positive")
+    if args.experiment == "framework":
         if args.fs != 64:
-            raise ValueError("The artifact training path currently requires 64 Hz subject masks")
-        missing_masks = [s for s in SUBJECTS if not (args.artifact_annotations / f"{s}.npz").is_file()]
-        if missing_masks:
-            raise FileNotFoundError(
-                "Strict artifact LOSO requires subject-provenanced 64 Hz masks; "
-                f"missing {missing_masks} in {args.artifact_annotations}"
-            )
-        verify_annotation_alignment(args.artifact_annotations, args.cache)
+            raise ValueError("The primary framework requires native 64 Hz subject masks; 25 Hz is a separate transfer study")
+        if args.artifact_annotations is None or args.tinyppg_model_file is None:
+            raise ValueError("Framework requires reviewed subject artifact masks and cited TinyPPG source; use --experiment raw for the preliminary CNN control")
+        if not args.tinyppg_model_file.is_file():
+            raise FileNotFoundError("TinyPPG author source file is missing")
+    elif args.artifact_annotations or args.tinyppg_model_file:
+        raise ValueError("Artifact options require --experiment framework")
+    folds = chosen_subjects(args.folds)
+    cache_hashes = {}
+    archive_hashes = set()
+    for subject in SUBJECTS:
+        path = args.cache / f"{subject}.npz"
+        load_subject(path, args.fs)
+        cache_hashes[subject] = sha256_file(path)
+        with np.load(path, allow_pickle=False) as data:
+            archive_hashes.add(str(data["archive_sha256"].item()))
+    if len(archive_hashes) != 1:
+        raise ValueError("Subject caches must have a shared source archive fingerprint")
+    annotations = verify_annotation_alignment(args.artifact_annotations, args.cache) if args.experiment == "framework" else None
+    torch.set_num_threads(args.threads)
     device = device_for(args.device)
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
+    seed_everything(args.seed)
     args.output.mkdir(parents=True, exist_ok=False)
-    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
-    config["torch"] = torch.__version__
-    config["device_resolved"] = str(device)
-    (args.output / "config.json").write_text(json.dumps(config, indent=2))
+    write_json(args.output / "config.json", {**vars(args), "model_version": MODEL_VERSION,
+        "report_sha256": REPORT_SHA256, "torch": str(torch.__version__), "numpy": np.__version__,
+        "device_resolved": str(device), "archive_sha256": next(iter(archive_hashes)),
+        "cache_sha256": cache_hashes, "annotation_provenance": annotations,
+        "source_sha256": {p.name: sha256_file(p) for p in Path(__file__).parent.glob("*.py")},
+        "tinyppg_source_sha256": sha256_file(args.tinyppg_model_file) if args.tinyppg_model_file else None})
     rows = []
-    for fold in folds:
-        print(f"Starting held-out {fold}; training/validation excludes it", flush=True)
-        row = run_fold(fold, args, device)
-        rows.append(row)
-        print(f"{fold}: {row['raw']} artifact={row.get('artifact', 'not evaluated')}", flush=True)
-    summary = {"folds_completed": len(rows), "folds_expected": len(folds),
-               "all_folds_complete": len(rows) == len(SUBJECTS) and all(r["status"] == "complete" for r in rows),
-               "raw_subject_mean_mae": float(np.mean([r["raw"]["mae"] for r in rows])),
-               "spectral_subject_mean_mae": float(np.mean([r["spectral_comparator"]["mae"] for r in rows])),
-               "artifact_folds": sum("artifact" in r for r in rows), "folds": rows}
-    (args.output / "summary.json").write_text(json.dumps(summary, indent=2))
+    for subject in folds:
+        print(f"Starting held-out {subject}: {args.experiment}", flush=True)
+        rows.append(run_fold(subject, args, device))
+        # Partial runs retain a truthful, recoverable summary after each completed fold.
+        complete = len(rows) == len(SUBJECTS) and all(r["status"] == "complete" for r in rows)
+        summary = {"experiment": args.experiment, "folds_completed": len(rows), "folds_expected": len(folds),
+                   "all_15_folds_complete": complete, "framework_complete": complete and args.experiment == "framework",
+                   "raw": macro_metrics(rows, "raw"), "spectral_comparator": macro_metrics(rows, "spectral_comparator"),
+                   "folds": rows}
+        if args.experiment == "framework":
+            summary.update({"raw_on_accepted": macro_metrics(rows, "raw_on_accepted"),
+                            "cleaned_on_accepted": macro_metrics(rows, "cleaned_on_accepted"),
+                            "subject_mean_coverage": float(np.mean([r["coverage"] for r in rows]))})
+        write_json(args.output / "summary.json", summary)
+        print(f"{subject}: {rows[-1]['raw']} framework_complete={summary['framework_complete']}", flush=True)
     print(f"Saved {args.output / 'summary.json'}", flush=True)
 
 
 def main() -> None:
-    args = parser().parse_args()
-    if args.command == "prepare":
-        prepare(args)
-    else:
-        loso(args)
+    cli = parser()
+    args = cli.parse_args()
+    try:
+        if args.command == "prepare":
+            prepare(args)
+        else:
+            loso(args)
+    except (ValueError, FileNotFoundError) as error:
+        cli.exit(2, f"error: {error}\n")
 
 
 if __name__ == "__main__":

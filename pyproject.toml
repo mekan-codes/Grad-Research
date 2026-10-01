@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ppg-hr-research"
-version = "0.1.0"
-description = "Subject-disjoint PPG heart rate research experiments"
+version = "0.2.0"
+description = "Compact PPG regression and paper-aligned subject-disjoint artifact experiments"
 requires-python = ">=3.11"
 dependencies = [
   "numpy>=1.26",

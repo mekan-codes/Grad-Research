@@ -1,42 +1,90 @@
-# Heart rate training protocol
+# Heart-rate training protocol
 
-This protocol interprets the methods in `midterm_grad_research_report_mekan (1).docx` (Methods III.6 and evaluation paragraphs). It is a research plan, not a result. The original report remains the source for the stated aims; the decisions below make its unspecified training choices explicit before final testing.
+## Authoritative report and contribution
 
-## Research question and attribution
+Source: `midterm_grad_research_report_mekan (1).docx`, Methods III.7–8, SHA-256 `925b0f971db2336142fdd680dc03fec042d14c58914b920f72cadce10d63993e`. A byte-identical local copy is in ignored `data/research_docs/`. The attached report is unchanged. This protocol makes its unspecified implementation choices explicit; those choices require validation and are not results.
 
-Train this project's own PPG-to-HR estimator and ask whether a separately attributed TinyPPG artifact stage changes its error and usable coverage. TinyPPG is an artifact segmenter, not the HR estimator. Cite Zheng et al., *Tiny-PPG* (2023), its repository, and Reiss et al., PPG-DaLiA, in the thesis and any results. The HR architecture and learned HR weights belong to this project; common CNN components alone do not establish a novel published method.
+The research question is whether explicit sample-level artifact rejection changes HR error and usable coverage relative to the **same estimator without artifact removal**. The project implements/trains its HR regressor. TinyPPG's published segmentation architecture and source remain external, attributed to Zheng et al. Public data is attributed to Reiss et al. No claim of a novel CNN architecture, reproduced author accuracy, or improved HR performance follows merely from writing or training this code.
 
-## Public-data contract
+## Primary input and reference
 
-1. Use PPG-DaLiA S1–S15 with wrist BVP at native 64 Hz. Resampling to 25 Hz is a separately named transfer experiment, never silently mixed with 64 Hz.
-2. For each 30-second window: 0.9–5 Hz bandpass, per-window min-max scaling, 15-second stride. Preserve the window start, subject, sample rate, and preprocessing version. The 15-second stride is an implementation choice; report it with results.
-3. ECG-derived public labels describe 8-second intervals shifted by 2 seconds. Assign each 30-second window the median of finite, plausible labels whose interval centers fall in the window. Fix this aggregation before final runs. ECG is reference only, never an inference input.
-4. For held-out subject Si, choose a different validation subject from the other 14 using a fixed rule; train on the remaining 13. Refit HR weights, and when applicable detector weights, for every fold. No preprocessing statistics, early stopping, threshold selection, or architecture changes can use Si.
-5. Save fold configuration, seed, data eligibility counts, epoch history, checkpoint, per-window predictions, and per-subject metrics. Final public result is the mean of the 15 subject metrics, with the subject spread and number of eligible windows shown. Report MAE and RMSE in BPM, not just pooled-window error.
+- PPG-DaLiA S1–S15, native 64 Hz wrist BVP, 30-second/1,920-sample windows, 15-second stride.
+- Third-order 0.9–5 Hz Butterworth bandpass with zero-phase filtering per window; per-window Min-Max scaling. No cross-subject fitted preprocessing statistics.
+- ECG-derived public HR labels cover 8-second intervals shifted by 2 seconds. A window's target is the median of finite 40–220 BPM labels whose interval centers fall inside it; at least five labels are required. Filter band, stride, aggregation and eligibility limits must be reported. In particular, the report's 0.9 Hz low cutoff can attenuate pulse fundamentals below 54 BPM; the spectral comparator is subject to the same input filter.
+- Windows with nonfinite/flat PPG or insufficient reference labels are excluded before either inference path. Preparation logs eligibility counts, archive fingerprint, subject identity and preprocessing version. Unversioned historical caches must be regenerated.
+- ECG is target/reference only. The CNN receives only PPG; synchronized acceleration is retained by the collector but is not part of this starting architecture.
 
-## Ordered experiments
+## Starting HR architecture
 
-**A. Sanity comparators.** Run the fixed spectral peak comparator on the same held-out windows. It is an independent comparator, not the HR model or a feature secretly fed to it.
+Four Conv1d/ReLU stages with channels **16, 32, 48, 64**, kernels **15, 9, 7, 5**, stride 2 each; masked global average pooling; Linear(64,32), ReLU, Linear(32,1). No recurrent unit, attention, gated branch or BPM classification head. The scalar output is unbounded BPM. Fixed target scaling is `(BPM - 100) / 40`; Smooth-L1 loss uses beta 0.25 in scaled units.
 
-**B. Own HR model on raw PPG.** Train the project HR model on prepared full windows from the training subjects, stop on validation MAE, and evaluate once on each held-out subject. This can proceed now. Tune architecture and training settings on training-side validation only, then freeze them for the final 15-fold run. A one-fold or capped-window run is a development check, not a thesis performance estimate.
+Variable-length accepted crops are padded only for batching. Length masks exclude padding after every convolution and during pooling. Batched and individually evaluated crops must agree. Crop amplitudes retain the original full-window normalization, so TinyPPG and HR share preprocessing.
 
-**C. Frozen TinyPPG effect with fixed HR weights.** For each fold, train or obtain a detector whose data provenance excludes Si and calibrate its artifact threshold and minimum accepted duration on that fold's validation subject. Freeze detector and HR weights. On held-out windows, show (i) raw HR on all eligible windows, (ii) raw HR on *exactly* the accepted subset, (iii) cleaned-crop HR on that same subset, and (iv) accepted-window coverage. Only (ii) versus (iii) is the paired comparison that isolates a preprocessing change with identical estimator weights. Report rejected-window counts; do not imply that better accepted-window MAE means better performance on all windows. The 50% minimum validation coverage rule currently in code is a provisional, predeclared operating constraint and should be justified in the thesis.
+Development defaults: AdamW, HR learning rate 0.001, weight decay 0.0001, batch size 64, 40 epochs maximum, validation-MAE early stopping with patience 6, gradient norm limit 5, seed 42. These are starting choices, not evidence of optimality. Freeze all settings before confirmatory test-fold evaluation. Add a GRU/attention extension only if training-side validation justifies it, as a separately declared experiment.
 
-**D. Crop-aware HR training (separate experiment).** Full 30-second training and short accepted-crop inference create an input-length and quality distribution shift. After artifact masks and provenance are verified, train a second HR model with a predefined mix of raw windows and *training-fold* detector crops. Choose the mix using training-side validation and rerun all folds with frozen settings. Compare its raw and cleaned predictions using the same paired method. Label this as an optimized pipeline experiment; never combine its result with B/C to claim a detector-only benefit. An accepted-only HR model is another possible ablation, but it answers a different question and has lower usable coverage.
+## Subject separation and detector provenance
 
-## TinyPPG gate
+For test subject Si, the next subject cyclically is validation, and the other 13 subjects train. Both stages use this same separation. Detector and HR weights are newly fitted per fold. No held-out signals, artifact annotations, ECG targets or errors choose architecture, checkpoints, thresholds or minimum duration. Held-out artifact annotations are read only for final segmentation reporting.
 
-The author's 64 Hz state dict is available in the historical repository, and a local 25 Hz checkpoint exists. Their subject training sets are not documented well enough here to assert PPG-DaLiA held-out independence. TinyPPG's bundled `X`/`y_seg` arrays also do not contain subject IDs. Consequently, these weights can only support exploratory tests or truly external-domain checks, never the confirmatory public LOSO artifact result. For that result, obtain sample-level masks with subject provenance, verify whether mask `1` means artifact, and train or initialize a separate detector entirely within each fold's training side. Record the author model source revision, source hash, checkpoint hash, mask provenance, and input normalization. Validate segmentation itself on train-side subjects before using its output to reject HR windows. The local 25 Hz TinyPPG configuration outputs 744 probabilities for 750 PPG samples; the adapter linearly resizes probabilities to 750 positions before crop selection. This adaptation requires visual mask-alignment checks on labeled traces.
+The framework requires one NPZ for every S1–S15 containing `subject_id`, `fs=64`, `x`, binary `artifact_mask` and `start_s`. Annotated inputs and timestamps must identify exact prepared HR windows; a reviewed subset per subject is sufficient, and **1 means artifact**. Detector training/calibration and segmentation metrics use those annotated subsets. HR training, paired HR error, and coverage use all eligible PPG windows; annotation coverage is reported separately. Merely naming files after subjects is insufficient provenance. `annotation_manifest.json` must record:
 
-## Own watch/Polar recordings
+```json
+{
+  "fs": 64,
+  "mask_polarity": "1=artifact",
+  "preprocessing_version": "ppg-dalia-64-or-25hz-window-v2",
+  "annotation_source": "identify the real annotation dataset/version or recording source",
+  "labeling_method": "describe how sample masks were produced and checked",
+  "alignment_reviewed": true,
+  "subject_sha256": {"S1": "actual file digest, with entries for S1-S15"}
+}
+```
 
-Keep Galaxy Watch green PPG at 25 Hz and Polar H10 ECG at its recorded rate (currently expected near 130 Hz). Audit timestamps, effective rate, gaps, overlap, activity labels, and PPG availability before building windows. Derive HR only from ECG R-R intervals, and manually review candidate R peaks/trace quality before final claims. Retain participant and session IDs. Split by participant, not window or session, when estimating generalization to new people. A session from a person in training cannot be the held-out test for that person. First report an external evaluation of the public-trained 25 Hz HR model; fine-tuning and local participant-disjoint evaluation are distinct results. Additional recordings should enter the data directory without changing the code or split rules. At least three distinct people are needed for a train/validation/test participant split in the current runner.
+Set review metadata only after real labeled-trace checks. Both clean/artifact classes must occur in validation masks. Current author arrays lack usable subject IDs and cannot establish strict fold independence. Historical 64/25 Hz pretrained detector weights are archived and have no route into the confirmatory runner.
 
-## Current evidence boundary
+TinyPPG's external architecture is fitted here using binary cross entropy on its segmentation probabilities, exposed as logits by the adapter. This is an explicitly documented project training adaptation, **not a reproduction of the author's full contrastive-training/pruning recipe**. Record source/annotation hashes and detector history. The local source is byte-identical to author revision `812ad6c88ddfca6d199531dd5f36987989bc78eb`, recorded in `data/external/tinyppg/SOURCE.json`. At the current configuration the unpruned detector has 416,830 parameters; the HR CNN has 33,233. This does not reproduce the paper's smaller pruned deployment model. The source adapter resizes output only if the author network's sample count differs; this requires visual sample-alignment review before using the annotations in a final experiment.
 
-The two locally inspected July 23 pilot sessions have no watch PPG or IMU samples, so they cannot train a PPG HR estimator. Do not call their ECG-only data a completed watch training set. The public raw archive is available outside this clean branch and can be prepared. No final 15-fold HR result or valid subject-disjoint TinyPPG result has been established yet.
+## Detector-first training and acceptance
+
+1. Train TinyPPG using the 13 training subjects; early-stop on validation segmentation loss. Detector defaults: AdamW, learning rate 0.001, weight decay 0.0001, batch size 16, maximum 30 epochs, patience 6, seed 42.
+2. On the reviewed annotated validation subset only, search artifact-probability thresholds 0.3/0.5/0.7/0.9/0.95 and minimum contiguous clean duration 8/12/16 seconds. Choose the operating point with the lowest reference artifact fraction inside accepted crops, subject to the predeclared minimum validation window coverage. Ties prefer sample-level artifact F1, then coverage, longer minimum duration, and lower threshold. This selection uses validation artifact labels and occurs before HR training.
+3. The default minimum validation coverage is 50%, configurable before final evaluation. It is a provisional research operating constraint and needs justification in the paper. If no candidate meets it, stop; do not hide the failure or fall back to an uncalibrated threshold.
+4. Freeze detector parameters and acceptance settings. In each eligible window, select the longest contiguous region whose artifact probabilities are below the threshold. Reject windows without sufficient accepted duration. Do not concatenate separated pieces into a fictitious continuous waveform.
+5. Train HR on accepted **training-subject** crops. Early-stop on accepted validation crops. The raw-CNN preliminary control trains on full windows and has a separate experiment identity; it is not substituted for this primary framework.
+
+Both paths predict the same original 30-second ECG-derived window target. The crop is partial evidence for that target; its local HR is not assumed identical during rapid HR changes. This is a declared modeling limitation. Preserve crop location/duration, keep the original reference identical for the paired test, and discuss the limitation rather than relabeling held-out targets according to the selected crop.
+
+## Final evaluation
+
+With both stages and acceptance settings frozen, evaluate each held-out subject once. The **same HR checkpoint** produces full-window baseline predictions and accepted-crop framework predictions. Report:
+
+- Baseline MAE/RMSE on all eligible windows.
+- Baseline MAE/RMSE on exactly the accepted subset.
+- Framework MAE/RMSE on that identical subset; paired comparison isolates the inference change with fixed estimator weights.
+- Accepted/rejected counts, window coverage, retained-sample fraction and crop durations.
+- Segmentation accuracy, precision, recall and artifact F1 against held-out masks; undefined metrics stay null.
+- HR/detector parameter counts and completed-device offline latency for raw and combined paths, with hardware and batch settings.
+- Each subject's results, unweighted means and population standard deviations of subject MAE/RMSE, and the number of subjects with accepted predictions. A zero-coverage subject is reported and not silently assigned zero error.
+
+The spectral peak estimator is a separate sanity comparator on the same prepared PPG. Its estimate is never an HR-network input or initialization. Avoid calling prepared PPG "unfiltered": both paths share bandpass/normalization; the baseline omits only artifact removal.
+
+Every run stores source/data fingerprints, report fingerprint, split, seed/settings, checkpoint provenance, epoch history, calibration and per-window predictions. A full raw-only result cannot set `framework_complete`. Partial/capped/explicit-development runs remain nonfinal. Full public evidence requires all 15 framework folds with frozen settings and verified annotation provenance; pooled-window error alone is insufficient.
+
+## Separate 25 Hz watch study
+
+Public-to-watch preparation resamples native PPG-DaLiA to 25 Hz as a separately named experiment. The new checkpoint's architecture and rate must match; old model weights are refused. Galaxy Watch green PPG remains 25 Hz (750 samples/window), with Polar H10 ECG near 130 Hz as reference. Audit timestamps, usable PPG, effective rates, gaps, overlap, event markers and final transfer. Candidate R peaks and raw ECG traces need review before final local results.
+
+First assess a fixed public-trained 25 Hz model on watch people without fitting on those people (`watch_train --mode external`). Fine-tuning is a distinct participant-disjoint study (`--mode fine-tune`), with one validation person and at least three people total; multiple sessions from one person remain together. Watch results are reported separately from public LOSO. The current watch runner is a raw-CNN path. Artifact-aware watch assessment requires a separately validated 25 Hz detector and annotations; removed historical weights cannot substitute for that work.
+
+## Recovery and present evidence boundary
+
+The previous code is recoverable through Git tag `pre-hr-estimator-reset-20261002`. Old prototypes, caches, unverified detector weights and smoke results are preserved outside the active workspace in `C:\Users\user\Desktop\Grad Research Archive\20261002-reset`. Raw public data, participant/device recordings and the active collector are preserved.
+
+Software checks and development fits verify implementation behavior. They do not establish HR accuracy, detector quality or successful recruitment-ready recording. Real subject-provenanced artifact annotations and a final 15-fold framework experiment are still required. The inspected watch pilot lacks ECG reference, so transferred nonzero PPG is not a scientifically usable labeled training session.
+
+Reset verification on 2026-10-02: 13 focused tests passed, including crop padding invariance, detector-first/frozen training, subject/window annotation alignment, and separation of external watch assessment from participant-disjoint fine-tuning. Both public caches contain all 15 subjects and 8,612 windows. Regenerated arrays match every preserved prior cache (15 native-rate subject caches and the one prior 25 Hz cache). Bounded 64/25 Hz raw-control fits completed with finite predictions and remain marked development; the author adapter passed a synthetic forward/backward check without saving detector weights. Inspect `runs/rebuild_validation64/rebuild_audit.json` for the data/split preservation audit. These checks do not constitute a final framework result.
 
 ## Sources
 
-- Reiss et al., [PPG-DaLiA at UCI](https://archive.ics.uci.edu/dataset/495/ppg) and [dataset readme](https://archive.ics.uci.edu/ml/machine-learning-databases/00495/readme.pdf).
+- Reiss et al., [PPG-DaLiA](https://archive.ics.uci.edu/dataset/495/ppg) and its dataset readme.
 - Zheng et al., [Tiny-PPG paper](https://arxiv.org/abs/2305.03308) and [author repository](https://github.com/SZTU-wearable/Tiny-PPG).

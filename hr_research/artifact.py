@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import importlib.util
 import hashlib
 from pathlib import Path
@@ -12,6 +11,7 @@ from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from .data import FS, WINDOW_SAMPLES
+from .training import seed_everything, sha256_file, write_json
 
 
 class ArtifactNet(nn.Module):
@@ -32,6 +32,8 @@ class ArtifactNet(nn.Module):
         if x.ndim == 2:
             x = x[:, None, :]
         probability = self.net(x)["seg"].squeeze(1)
+        if not torch.isfinite(probability).all() or torch.any((probability < 0) | (probability > 1)):
+            raise ValueError("TinyPPG must return finite sigmoid segmentation probabilities")
         if probability.shape[-1] != x.shape[-1]:
             # Some 25 Hz kernel configurations return 744 values for a
             # 750-sample input. Define a sample-aligned mask before cropping.
@@ -69,6 +71,9 @@ def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject:
                    seed: int, model_file: Path) -> dict:
     if val_subject in train_subjects or not train_subjects:
         raise ValueError("Artifact train and validation subjects must be disjoint")
+    if epochs <= 0 or batch_size <= 0:
+        raise ValueError("Artifact epochs and batch size must be positive")
+    seed_everything(seed)
     x_train, m_train = load_annotations(annotation_dir, train_subjects)
     x_val, m_val = load_annotations(annotation_dir, [val_subject])
     model = ArtifactNet(model_file).to(device)
@@ -98,6 +103,8 @@ def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject:
         with torch.inference_mode():
             for x, y in val_loader:
                 loss = loss_fn(model(x.to(device)), y.to(device))
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite artifact training loss")
                 val_sum += float(loss) * len(x)
         row = {"epoch": epoch, "train_loss": train_sum/len(x_train),
                "val_loss": val_sum/len(x_val)}
@@ -109,12 +116,15 @@ def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject:
                         "train_subjects": train_subjects, "val_subject": val_subject,
                         "tinyppg_source_sha256": hashlib.sha256(model_file.read_bytes()).hexdigest(),
                         "annotation_dir": str(annotation_dir.resolve()),
+                        "mask_polarity": "1=artifact", "seed": seed,
+                        "annotation_sha256": {s: sha256_file(annotation_dir / f"{s}.npz")
+                                              for s in train_subjects + [val_subject]},
                         "best_epoch": epoch}, output)
         else:
             wait += 1
             if wait >= 6:
                 break
-    (output.parent / "artifact_history.json").write_text(json.dumps(history, indent=2))
+    write_json(output.parent / "artifact_history.json", history)
     return {"best_val_loss": best, "best_epoch": min(history, key=lambda row: row["val_loss"])["epoch"]}
 
 
@@ -134,38 +144,18 @@ def load_detector(path: Path, test_subject: str, device: torch.device,
     model = ArtifactNet(model_file).to(device)
     model.load_state_dict(checkpoint["model_state"], strict=True)
     model.eval()
-    return model
-
-
-def load_external_detector(path: Path, model_file: Path, fs: int,
-                           device: torch.device) -> ArtifactNet:
-    """Load cited TinyPPG weights for external-domain evaluation only.
-
-    This loader does not assert subject-disjoint provenance. Never use it for
-    PPG-DaLiA LOSO unless training subjects are independently documented.
-    """
-    state = torch.load(path, map_location="cpu", weights_only=True)
-    if isinstance(state, dict) and "model_state_dict" in state:
-        metadata = state.get("architecture_metadata", {})
-        if int(metadata.get("target_hz", -1)) != fs:
-            raise ValueError(f"TinyPPG checkpoint targets {metadata.get('target_hz')} Hz, expected {fs}")
-        kernel_sizes = tuple(int(k) for k in state.get("model_kwargs", {}).get("kernel_sizes", (80, 40, 20)))
-        weights = state["model_state_dict"]
-    elif fs == 64 and isinstance(state, dict):
-        kernel_sizes = (80, 40, 20)
-        weights = state
-    else:
-        raise ValueError("Raw upstream TinyPPG weights have no 25 Hz configuration metadata")
-    model = ArtifactNet(model_file, kernel_sizes).to(device)
-    model.net.load_state_dict(weights, strict=True)
-    model.eval()
     for parameter in model.parameters():
         parameter.requires_grad_(False)
     return model
 
 
-def longest_clean_crop(x: np.ndarray, artifact_probability: np.ndarray,
-                       threshold: float, min_seconds: int, fs: int = FS) -> np.ndarray | None:
+def clean_crop_bounds(artifact_probability: np.ndarray, threshold: float,
+                      min_seconds: int, fs: int = FS) -> tuple[int, int] | None:
+    probability = np.asarray(artifact_probability)
+    if probability.ndim != 1 or not np.isfinite(probability).all() or np.any((probability < 0) | (probability > 1)):
+        raise ValueError("Expected one finite artifact probability per PPG sample")
+    if not 0 < threshold < 1 or min_seconds <= 0 or fs <= 0:
+        raise ValueError("Invalid crop threshold, duration, or sample rate")
     clean = np.asarray(artifact_probability) < threshold
     edges = np.flatnonzero(np.diff(np.r_[False, clean, False]))
     if not len(edges):
@@ -174,11 +164,83 @@ def longest_clean_crop(x: np.ndarray, artifact_probability: np.ndarray,
     best = int(np.argmax(lengths))
     if lengths[best] < min_seconds * fs:
         return None
-    return x[edges[2*best]:edges[2*best+1]]
+    return int(edges[2*best]), int(edges[2*best+1])
+
+
+def longest_clean_crop(x: np.ndarray, artifact_probability: np.ndarray,
+                       threshold: float, min_seconds: int, fs: int = FS) -> np.ndarray | None:
+    if np.asarray(x).shape != np.asarray(artifact_probability).shape:
+        raise ValueError("PPG and artifact probabilities must have identical sample alignment")
+    bounds = clean_crop_bounds(artifact_probability, threshold, min_seconds, fs)
+    return None if bounds is None else x[bounds[0]:bounds[1]]
+
+
+def accepted_crops(x: np.ndarray, probabilities: np.ndarray, threshold: float,
+                   min_seconds: int, fs: int = FS) -> tuple[list[np.ndarray], np.ndarray, list]:
+    if x.shape != probabilities.shape:
+        raise ValueError("Detector probabilities must match every input PPG sample")
+    windows, indices, bounds = [], [], []
+    for i, (signal, probability) in enumerate(zip(x, probabilities)):
+        selected = clean_crop_bounds(probability, threshold, min_seconds, fs)
+        if selected is not None:
+            windows.append(signal[selected[0]:selected[1]])
+            indices.append(i)
+            bounds.append(selected)
+    return windows, np.asarray(indices, np.int64), bounds
+
+
+def segmentation_metrics(mask: np.ndarray, probability: np.ndarray, threshold: float) -> dict:
+    if mask.shape != probability.shape or not np.isin(mask, [0, 1]).all() or not np.isfinite(probability).all():
+        raise ValueError("Segmentation metrics require aligned binary reference masks")
+    reference, predicted = mask.astype(bool), probability >= threshold
+    tp = int(np.sum(reference & predicted))
+    fp = int(np.sum(~reference & predicted))
+    fn = int(np.sum(reference & ~predicted))
+    denominator = 2 * tp + fp + fn
+    return {"samples": int(mask.size), "artifact_samples": int(reference.sum()),
+            "accuracy": float(np.mean(reference == predicted)),
+            "precision": tp / (tp + fp) if tp + fp else None,
+            "recall": tp / (tp + fn) if tp + fn else None,
+            "f1": 2 * tp / denominator if denominator else None}
+
+
+def calibrate_detector(x_val: np.ndarray, masks_val: np.ndarray, probabilities: np.ndarray,
+                       min_coverage: float = 0.5, fs: int = FS) -> dict:
+    """Select acceptance using validation artifact labels, before HR training.
+
+    Minimize reference artifact fraction in accepted crops subject to coverage.
+    Ties prefer segmentation F1, coverage, then longer minimum crop duration.
+    No held-out subject or HR test target participates in this selection.
+    """
+    if not len(x_val) or not 0 < min_coverage <= 1:
+        raise ValueError("Calibration needs validation windows and coverage in (0, 1]")
+    if not np.array_equal(np.unique(masks_val), [0, 1]):
+        raise ValueError("Validation annotations need both clean and artifact samples for detector calibration")
+    candidates = []
+    for threshold in (0.3, 0.5, 0.7, 0.9, 0.95):
+        segmentation = segmentation_metrics(masks_val, probabilities, threshold)
+        for seconds in (8, 12, 16):
+            crops, indices, bounds = accepted_crops(x_val, probabilities, threshold, seconds, fs)
+            crop_masks = [masks_val[i, left:right] for i, (left, right) in zip(indices, bounds)]
+            contamination = float(np.concatenate(crop_masks).mean()) if crop_masks else None
+            candidates.append({"threshold": threshold, "min_clean_seconds": seconds,
+                               "coverage": len(indices) / len(x_val), "accepted": len(indices),
+                               "retained_sample_fraction": sum(map(len, crops)) / x_val.size,
+                               "accepted_artifact_fraction": contamination,
+                               "segmentation": segmentation})
+    viable = [c for c in candidates if c["coverage"] >= min_coverage]
+    if not viable:
+        raise ValueError("No detector operating point meets validation coverage; framework cannot train")
+    selected = min(viable, key=lambda c: (c["accepted_artifact_fraction"],
+                                          -(c["segmentation"]["f1"] or 0.),
+                                          -c["coverage"], -c["min_clean_seconds"], c["threshold"]))
+    return {"selected": selected, "candidates": candidates, "min_validation_coverage": min_coverage,
+            "rule": "lowest validation crop artifact fraction; ties: F1, coverage, duration, threshold"}
 
 
 def detector_probabilities(model: ArtifactNet, x: np.ndarray, device: torch.device,
                            batch_size: int) -> np.ndarray:
+    model.eval()
     batches = []
     with torch.inference_mode():
         for start in range(0, len(x), batch_size):
