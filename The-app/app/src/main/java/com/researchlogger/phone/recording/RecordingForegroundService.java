@@ -67,6 +67,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private PolarH10Recorder polarRecorder;
     private CsvSessionWriter writer;
     private SessionMetadata metadata;
+    private boolean ppgSignalSeen;
     private volatile boolean recording;
     private boolean stopping;
     private long pendingStopNs;
@@ -251,6 +252,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
         Log.i(TAG, "Stop requested " + (metadata == null ? "unknown" : metadata.sessionId));
         wearCommandClient.sendControl("stop", metadata == null ? "" : metadata.sessionId);
         polarRecorder.stop();
+        polarStatus = polarRecorder.getConnectionStatus();
         writer.appendEvent(pendingStopNs, "stop_requested", "stop_requested");
         statusText = "Stopping: waiting for durable watch files";
         handler.removeCallbacks(stopTimeout);
@@ -388,6 +390,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
             }
             lastPpgNs = timestampNs;
             metadata.ppgCount++;
+            if (ppg != 0) ppgSignalSeen = true;
             writer.appendPpg(timestampNs, ppg);
         }
     }
@@ -444,8 +447,12 @@ public final class RecordingForegroundService extends Service implements PolarH1
         }
         if (firstEcgNs == 0L) {
             firstEcgNs = timestampNs;
+            polarStatus = "ECG samples arriving";
         }
         lastEcgNs = timestampNs;
+        if (metadata.polarDeviceId == null) {
+            metadata.polarDeviceId = polarRecorder.getConnectedDeviceId();
+        }
         metadata.ecgCount++;
         writer.appendEcg(timestampNs, ecgUv);
     }
@@ -470,6 +477,9 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     private void validateAndWriteMetadata(long stopNs) {
         try {
+            if (polarRecorder.getConnectedDeviceId() != null) {
+                metadata.polarDeviceId = polarRecorder.getConnectedDeviceId();
+            }
             metadata.stopTimeUtc = recording ? null : SessionMetadata.utcNow();
             long elapsedNs = Math.max(1L, stopNs - sessionStartNs);
             metadata.ppgHz = hz(metadata.ppgCount, firstPpgNs, lastPpgNs, elapsedNs);
@@ -506,14 +516,14 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     private void clearCounters() {
         warnings.clear();
+        ppgSignalSeen = false;
         imuBuffer.clear();
         pendingStopNs = 0L;
         firstPpgNs = firstImuNs = firstEcgNs = 0L;
         lastPpgNs = lastImuNs = lastEcgNs = 0L;
         polarAnchorNs = 0L;
         watchStatus = "Starting watch";
-        polarStatus = polarRecorder.getConnectedDeviceId() == null
-                ? "Searching for Polar H10" : "Connected " + polarRecorder.getConnectedDeviceId();
+        polarStatus = polarRecorder.getConnectionStatus();
     }
 
     private void closeActiveObjects() {
@@ -523,6 +533,17 @@ public final class RecordingForegroundService extends Service implements PolarH1
         if (writer != null) {
             writer.close();
         }
+    }
+
+    private String collectionStatus() {
+        if (stopping) return "Stopping";
+        if (!recording || metadata == null) return "Not recording";
+        String pending = "";
+        if (!ppgSignalSeen) pending += " PPG";
+        if (metadata.imuCount == 0L) pending += " IMU";
+        if (metadata.ecgCount == 0L) pending += " ECG";
+        return pending.isEmpty() ? "Received all three streams"
+                : "Session running; waiting for" + pending;
     }
 
     private void broadcastState() {
@@ -539,12 +560,14 @@ public final class RecordingForegroundService extends Service implements PolarH1
         intent.putExtra("recording", recording);
         intent.putExtra("stopping", stopping);
         intent.putExtra("status", statusText);
+        intent.putExtra("collection_status", collectionStatus());
         intent.putExtra("watch", liveWatchStatus);
         intent.putExtra("polar", polarStatus);
         intent.putExtra("elapsed_ms", recording ? (System.currentTimeMillis() * 1_000_000L - sessionStartNs) / 1_000_000L : 0L);
         intent.putExtra("ppg_count", metadata == null ? 0L : metadata.ppgCount);
         intent.putExtra("imu_count", metadata == null ? 0L : metadata.imuCount);
         intent.putExtra("ecg_count", metadata == null ? 0L : metadata.ecgCount);
+        intent.putExtra("ppg_signal_seen", ppgSignalSeen);
         intent.putExtra("ppg_hz", metadata == null ? 0.0 : metadata.ppgHz);
         intent.putExtra("imu_hz", metadata == null ? 0.0 : metadata.imuHz);
         intent.putExtra("ecg_hz", metadata == null ? 0.0 : metadata.ecgHz);
@@ -578,6 +601,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
             JSONObject json = new JSONObject();
             json.put("recording", recording);
             json.put("status", statusText);
+            json.put("collection_status", collectionStatus());
             json.put("watch", liveWatchStatus);
             json.put("polar", polarStatus);
             json.put("elapsed_ms", recording ? (System.currentTimeMillis() * 1_000_000L - sessionStartNs) / 1_000_000L : 0L);

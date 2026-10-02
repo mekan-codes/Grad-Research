@@ -46,10 +46,11 @@ public final class WearMainActivity extends Activity {
         public void onReceive(Context context, Intent intent) {
             try {
                 JSONObject json = new JSONObject(intent.getStringExtra(WatchRecordingService.EXTRA_STATE_JSON));
-                phoneStatus.setText("Phone: " + json.optString("status", "unknown"));
+                phoneStatus.setText("Phone: " + json.optString("collection_status", "unknown")
+                        + "\n" + json.optString("status", ""));
                 watchStatus.setText("Watch: " + json.optString("watch", "not connected"));
                 polarStatus.setText("Polar H10: " + json.optString("polar", "not connected"));
-                elapsed.setText("Elapsed: " + formatElapsed(json.optLong("elapsed_ms", 0L)));
+                elapsed.setText("Session elapsed: " + formatElapsed(json.optLong("elapsed_ms", 0L)));
                 ppg.setText(String.format(Locale.US, "PPG: %d samples, %.2f Hz",
                         json.optLong("ppg_count", 0L), json.optDouble("ppg_hz", 0.0)));
                 imu.setText(String.format(Locale.US, "IMU: %d samples, %.2f Hz",
@@ -138,7 +139,7 @@ public final class WearMainActivity extends Activity {
         phoneStatus = addLine(root, "Phone: unknown");
         watchStatus = addLine(root, "Watch: not connected");
         polarStatus = addLine(root, "Polar H10: not connected");
-        elapsed = addLine(root, "Elapsed: 00:00:00");
+        elapsed = addLine(root, "Session elapsed: 00:00:00");
         ppg = addLine(root, "PPG: 0 samples, 0.00 Hz");
         imu = addLine(root, "IMU: 0 samples, 0.00 Hz");
         ecg = addLine(root, "ECG: 0 samples, 0.00 Hz");

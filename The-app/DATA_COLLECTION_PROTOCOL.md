@@ -31,10 +31,18 @@ After `REST_2`, save the `FREE_LIVING` marker and let the participant continue o
 
 ## Required pilot gate before recruitment
 
+Connect H10 before starting. **Bluetooth connected** alone does not confirm ECG access:
+wait for **ECG service ready**, then verify the ECG sample counter increases after Start.
+Disconnect the H10 in Polar Flow/Beat or other collectors if the ECG service remains unavailable,
+then tap **Connect H10** to create a fresh connection. The session timer measures elapsed time
+since Start, including sensor startup. The tested Galaxy Watch delivers green PPG in roughly
+12-second batches, so the PPG counter can update late even while sample timestamps are regular.
+The status line lists pending streams until nonzero PPG, IMU, and ECG have arrived.
+
 Complete a short physical-device session containing at least one custom activity marker. Stop the session, wait for both watch files to transfer, and press **Pilot check**. The application writes `pilot_validation.json` in the session folder and reports PASS only when all checks below succeed:
 
 - PPG, IMU, and ECG each contain samples. Green PPG must also vary and be mostly nonzero; a 25 Hz stream of zeros fails.
-- Allow the watch's optical sensor to settle before the activity block. The collector can switch to the supported legacy green tracker if the continuous green stream stays at zero; zero samples are retained in the raw CSV for provenance and excluded from training windows.
+- Allow the watch's optical sensor to settle before the activity block. The collector prefers the supported green-only tracker, with continuous GREEN used when the green-only tracker is unavailable; zero samples are retained in the raw CSV for provenance and excluded from training windows.
 - Effective sampling rates are 20-30 Hz for PPG, 20-30 Hz for IMU, and 120-140 Hz for ECG.
 - At least one event marker is present.
 - The three streams overlap in time and their first timestamps differ by no more than 30 seconds.
@@ -43,6 +51,27 @@ Complete a short physical-device session containing at least one custom activity
 
 Participant recruitment must not begin on the basis of a software build alone. A real phone-watch-H10 pilot must produce a PASS result first.
 PASS checks capture and timing, not HR accuracy or pulse quality. Review green PPG for clipping and motion artifacts, and review ECG R peaks before using the session as training evidence.
+
+### Device capture check, 2026-10-02
+
+Galaxy A24 (SM-A245F), Galaxy Watch (SM-R910), Polar H10: diagnostic session
+`session_20261002_121940` passed the capture audit after Polar Flow was closed and
+Research Logger made a fresh H10 connection. The preceding sessions had zero ECG;
+Bluetooth connection alone had not established the ECG service.
+
+| Stream | Saved samples | Effective rate | Largest sample gap |
+| --- | ---: | ---: | ---: |
+| Green PPG | 3,708 (all nonzero) | 25.01 Hz | 63.00 ms |
+| Accelerometer | 3,731 | 25.02 Hz | 40.07 ms |
+| H10 ECG | 18,469 | 130.13 Hz | 7.69 ms |
+
+Both durable watch files arrived, timestamps increased strictly, and the custom
+`DIAGNOSTIC_CONNECTIVITY` marker was saved. Independent CSV checks agreed with the
+app audit. PPG's first sample timestamp was 427 ms after Start although the first
+callback arrived about 13 seconds later. ECG began at 7,505 ms after Start. This is
+a connectivity diagnostic, not a participant activity session or proof of HR-label
+accuracy. The retained ECG clock warning records alignment to phone receipt time;
+precise cross-device alignment and waveform quality still require review.
 
 ## Where recordings go
 

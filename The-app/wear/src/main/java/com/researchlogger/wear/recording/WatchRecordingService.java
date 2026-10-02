@@ -171,7 +171,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
         nonzeroPpgCount = 0L;
         lastGreenStatus = Integer.MIN_VALUE;
         flatPpgWarningSent = false;
-        useLegacyGreenTracker = false;
+        // The green-only tracker yields real samples on the tested Galaxy Watch.
+        // Continuous GREEN returned startup zeros and added a failed startup cycle.
+        useLegacyGreenTracker = true;
         imuCount = 0L;
         lastPpgElapsedNs = 0L;
         lastImuElapsedNs = 0L;
@@ -183,7 +185,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
         acquireWakeLock();
         startAccelerometer();
         startSamsungGreenPpg();
-        phoneClient.sendStatus(WearProtocol.WATCH_STARTED, "Watch recording started", true, ppgCount, imuCount);
+        phoneClient.sendStatus(WearProtocol.WATCH_STARTED,
+                "Watch session started; awaiting PPG batch (about 12 seconds on tested watch)",
+                true, ppgCount, imuCount);
     }
 
     private void stopRecording() {
@@ -254,6 +258,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
                     try {
                         List<HealthTrackerType> supported = healthService.getTrackingCapability().getSupportHealthTrackerTypes();
                         Log.i(TAG, "Supported Samsung trackers: " + supported);
+                        if (useLegacyGreenTracker && !supported.contains(HealthTrackerType.PPG_GREEN)) {
+                            useLegacyGreenTracker = false;
+                        }
                         HealthTrackerType trackerType = useLegacyGreenTracker
                                 ? HealthTrackerType.PPG_GREEN : HealthTrackerType.PPG_CONTINUOUS;
                         if (!supported.contains(trackerType)) {
@@ -407,6 +414,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
             }
         } else {
             nonzeroPpgCount++;
+            if (nonzeroPpgCount == 1L) {
+                sendStatus("Green PPG samples arriving (batched updates)");
+            }
             consecutiveZeroPpg = 0L;
             if (flatPpgWarningSent) {
                 flatPpgWarningSent = false;

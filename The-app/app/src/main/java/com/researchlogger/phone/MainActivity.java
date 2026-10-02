@@ -39,7 +39,7 @@ public final class MainActivity extends Activity {
         public void onReceive(Context context, Intent intent) {
             watchStatus.setText("Watch: " + intent.getStringExtra("watch"));
             polarStatus.setText("Polar H10: " + intent.getStringExtra("polar"));
-            elapsed.setText("Elapsed: " + formatElapsed(intent.getLongExtra("elapsed_ms", 0L)));
+            elapsed.setText("Session elapsed: " + formatElapsed(intent.getLongExtra("elapsed_ms", 0L)));
             ppg.setText(String.format(Locale.US, "PPG: %d samples, %.2f Hz",
                     intent.getLongExtra("ppg_count", 0L),
                     intent.getDoubleExtra("ppg_hz", 0.0)));
@@ -49,10 +49,7 @@ public final class MainActivity extends Activity {
             ecg.setText(String.format(Locale.US, "ECG: %d samples, %.2f Hz",
                     intent.getLongExtra("ecg_count", 0L),
                     intent.getDoubleExtra("ecg_hz", 0.0)));
-            boolean recording = intent.getBooleanExtra("recording", false);
-            boolean stopping = intent.getBooleanExtra("stopping", false);
-            status.setText("Status: " + (stopping ? "Stopping"
-                    : recording ? "Recording" : "Not recording"));
+            status.setText("Status: " + intent.getStringExtra("collection_status"));
             detail.setText("Detail: " + intent.getStringExtra("status"));
             folder.setText("Export destination: " + intent.getStringExtra("folder"));
         }
@@ -100,7 +97,7 @@ public final class MainActivity extends Activity {
         connections.addView(button("Check watch", () -> send(RecordingForegroundService.ACTION_REFRESH, null)));
         connections.addView(button("Connect H10", () -> send(RecordingForegroundService.ACTION_CONNECT_POLAR, null)));
         root.addView(connections);
-        elapsed = addLine(root, "Elapsed: 00:00:00");
+        elapsed = addLine(root, "Session elapsed: 00:00:00");
         ppg = addLine(root, "PPG: 0 samples, 0.00 Hz");
         imu = addLine(root, "IMU: 0 samples, 0.00 Hz");
         ecg = addLine(root, "ECG: 0 samples, 0.00 Hz");
