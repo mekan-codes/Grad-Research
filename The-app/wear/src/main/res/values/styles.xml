@@ -1,6 +1,6 @@
 <resources>
     <style name="WearTheme" parent="android:style/Theme.DeviceDefault">
         <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#0B6E4F</item>
+        <item name="android:colorAccent">#B1E8C1</item>
     </style>
 </resources>

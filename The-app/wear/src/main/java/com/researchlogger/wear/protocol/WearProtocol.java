@@ -9,6 +9,10 @@ public final class WearProtocol {
     public static final String WATCH_STATUS = PREFIX + "/watch_status";
     public static final String WATCH_STARTED = PREFIX + "/watch_started";
     public static final String WATCH_PPG_BATCH = PREFIX + "/watch_ppg_batch";
+    public static final String LIVE_START = PREFIX + "/live_start";
+    public static final String LIVE_STOP = PREFIX + "/live_stop";
+    public static final String LIVE_PPG = PREFIX + "/live_ppg";
+    public static final String LIVE_ERROR = PREFIX + "/live_error";
     public static final String WATCH_IMU_BATCH = PREFIX + "/watch_imu_batch";
     public static final String WATCH_ERROR = PREFIX + "/watch_error";
     public static final String WATCH_DONE = PREFIX + "/watch_done";

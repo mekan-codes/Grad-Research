@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.util
 import hashlib
+import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -68,16 +70,18 @@ def load_annotations(directory: Path, subjects: list[str]) -> tuple[np.ndarray, 
 
 def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject: str,
                    output: Path, epochs: int, batch_size: int, device: torch.device,
-                   seed: int, model_file: Path) -> dict:
+                   seed: int, model_file: Path, lr: float = 1e-3) -> dict:
     if val_subject in train_subjects or not train_subjects:
         raise ValueError("Artifact train and validation subjects must be disjoint")
     if epochs <= 0 or batch_size <= 0:
         raise ValueError("Artifact epochs and batch size must be positive")
+    if not np.isfinite(lr) or lr <= 0:
+        raise ValueError("Artifact learning rate must be finite and positive")
     seed_everything(seed)
     x_train, m_train = load_annotations(annotation_dir, train_subjects)
     x_val, m_val = load_annotations(annotation_dir, [val_subject])
     model = ArtifactNet(model_file).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     loss_fn = nn.BCEWithLogitsLoss()
     generator = torch.Generator().manual_seed(seed)
     loader = DataLoader(TensorDataset(torch.from_numpy(x_train), torch.from_numpy(m_train)),
@@ -95,6 +99,8 @@ def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject:
             x, y = x.to(device), y.to(device)
             optimizer.zero_grad(set_to_none=True)
             loss = loss_fn(model(x), y)
+            if not torch.isfinite(loss):
+                raise ValueError("Nonfinite artifact training loss")
             loss.backward()
             optimizer.step()
             train_sum += float(loss.detach()) * len(x)
@@ -103,20 +109,22 @@ def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject:
         with torch.inference_mode():
             for x, y in val_loader:
                 loss = loss_fn(model(x.to(device)), y.to(device))
-            if not torch.isfinite(loss):
-                raise ValueError("Nonfinite artifact training loss")
+                if not torch.isfinite(loss):
+                    raise ValueError("Nonfinite artifact validation loss")
                 val_sum += float(loss) * len(x)
         row = {"epoch": epoch, "train_loss": train_sum/len(x_train),
                "val_loss": val_sum/len(x_val)}
         history.append(row)
-        print(f"artifact epoch {epoch}: {row}", flush=True)
+        write_json(output.parent / "artifact_history.json", history)
+        print(f"TinyPPG epoch {epoch}/{epochs} | train loss {row['train_loss']:.4f} | "
+              f"validation loss {row['val_loss']:.4f}", flush=True)
         if row["val_loss"] < best - 1e-5:
             best, wait = row["val_loss"], 0
             torch.save({"model_state": model.state_dict(), "fs": FS,
                         "train_subjects": train_subjects, "val_subject": val_subject,
                         "tinyppg_source_sha256": hashlib.sha256(model_file.read_bytes()).hexdigest(),
                         "annotation_dir": str(annotation_dir.resolve()),
-                        "mask_polarity": "1=artifact", "seed": seed,
+                        "mask_polarity": "1=artifact", "seed": seed, "learning_rate": lr,
                         "annotation_sha256": {s: sha256_file(annotation_dir / f"{s}.npz")
                                               for s in train_subjects + [val_subject]},
                         "best_epoch": epoch}, output)
@@ -124,7 +132,6 @@ def train_detector(annotation_dir: Path, train_subjects: list[str], val_subject:
             wait += 1
             if wait >= 6:
                 break
-    write_json(output.parent / "artifact_history.json", history)
     return {"best_val_loss": best, "best_epoch": min(history, key=lambda row: row["val_loss"])["epoch"]}
 
 
@@ -150,13 +157,14 @@ def load_detector(path: Path, test_subject: str, device: torch.device,
 
 
 def clean_crop_bounds(artifact_probability: np.ndarray, threshold: float,
-                      min_seconds: int, fs: int = FS) -> tuple[int, int] | None:
+                      min_seconds: int, fs: int = FS, *,
+                      clean_at_threshold: bool = False) -> tuple[int, int] | None:
     probability = np.asarray(artifact_probability)
     if probability.ndim != 1 or not np.isfinite(probability).all() or np.any((probability < 0) | (probability > 1)):
         raise ValueError("Expected one finite artifact probability per PPG sample")
     if not 0 < threshold < 1 or min_seconds <= 0 or fs <= 0:
         raise ValueError("Invalid crop threshold, duration, or sample rate")
-    clean = np.asarray(artifact_probability) < threshold
+    clean = probability <= threshold if clean_at_threshold else probability < threshold
     edges = np.flatnonzero(np.diff(np.r_[False, clean, False]))
     if not len(edges):
         return None
@@ -176,17 +184,113 @@ def longest_clean_crop(x: np.ndarray, artifact_probability: np.ndarray,
 
 
 def accepted_crops(x: np.ndarray, probabilities: np.ndarray, threshold: float,
-                   min_seconds: int, fs: int = FS) -> tuple[list[np.ndarray], np.ndarray, list]:
+                   min_seconds: int, fs: int = FS, *,
+                   clean_at_threshold: bool = False) -> tuple[list[np.ndarray], np.ndarray, list]:
     if x.shape != probabilities.shape:
         raise ValueError("Detector probabilities must match every input PPG sample")
     windows, indices, bounds = [], [], []
     for i, (signal, probability) in enumerate(zip(x, probabilities)):
-        selected = clean_crop_bounds(probability, threshold, min_seconds, fs)
+        selected = clean_crop_bounds(probability, threshold, min_seconds, fs,
+                                     clean_at_threshold=clean_at_threshold)
         if selected is not None:
             windows.append(signal[selected[0]:selected[1]])
             indices.append(i)
             bounds.append(selected)
     return windows, np.asarray(indices, np.int64), bounds
+
+
+class SegmentationOnlyDetector(nn.Module):
+    """Frozen TA detector without its unused contrastive-training projection.
+
+    Keep upstream segmentation code and learned values unchanged. Do not expose
+    a misleading embedding output after replacing the training-only branch.
+    Tiny-PPG Section 2.2.2 removes that projection head at inference too.
+    """
+
+    def __init__(self, detector: nn.Module):
+        super().__init__()
+        if detector.training or any(p.requires_grad for p in detector.parameters()):
+            raise ValueError("Freeze the detector before constructing segmentation-only inference")
+        if not hasattr(detector, "proj"):
+            raise ValueError("Expected the reviewed TinyPPG contrastive projection branch")
+        import copy
+        self.detector = copy.deepcopy(detector)
+        self.detector.proj = nn.Identity()
+        self.eval()
+
+    def forward(self, x):
+        return {"seg": self.detector(x)["seg"]}
+
+
+def load_watch_detector(package: Path, device: torch.device) -> tuple[nn.Module, dict]:
+    """Load the reviewed TA inference bundle, preserving its pad/crop alignment.
+
+    This is an external 25 Hz watch-study detector, not a substitute for the
+    subject-disjoint native-64-Hz detector used by the public framework.
+    """
+    package = package.resolve()
+    manifest = json.loads((package / "manifest.json").read_text(encoding="utf-8"))
+    for name, expected in manifest.items():
+        path = (package / name).resolve()
+        if package not in path.parents or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"TinyPPG package fingerprint mismatch: {name}")
+    weight_name = "weights/tinyppg_dalia_25hz_preprocessing_zip.pt"
+    metadata = json.loads((package / Path(weight_name).with_suffix(".json")).read_text(encoding="utf-8"))
+    config = metadata["config"]
+    if (config.get("sample_rate_hz") != 25 or config.get("window_samples") != 750
+            or config.get("bandpass_hz") != [0.9, 5.0]
+            or config.get("label") != "published manual mask, 1=artifact, 0=clean; nearest timestamp from 64 Hz"):
+        raise ValueError("TinyPPG watch input/output contract differs from the reviewed bundle")
+    if manifest[weight_name] != metadata["verification"]["checkpoint_sha256"]:
+        raise ValueError("TinyPPG checkpoint metadata disagrees with the manifest")
+    module_name = "_watch_tinyppg_" + manifest[weight_name][:12]
+    if module_name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            module_name, package / "__init__.py", submodule_search_locations=[str(package)])
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+    from importlib import import_module
+    supplied = import_module(module_name + ".use_weights")
+    # Compare the actual supplied preprocessing, not just a human-readable label.
+    from .data import preprocess_window
+    t = np.arange(750) / 25
+    probe = 1000 + 200 * np.sin(2 * np.pi * 1.4 * t) + 10 * np.sin(2 * np.pi * 0.2 * t)
+    if not np.array_equal(supplied.preprocess_window(probe, fs=25), preprocess_window(probe, fs=25)):
+        raise ValueError("Supplied TinyPPG preprocessing differs from the HR input")
+    model = supplied.load_detector(package / weight_name, str(device))
+    model.requires_grad_(False)
+    model.eval()
+    provenance = {"checkpoint_sha256": manifest[weight_name], "package_sha256": manifest,
+                  "fs": 25, "output_polarity": "1=artifact", "source": "TA-supplied external PPG-DaLiA detector",
+                  "upstream_commit": config["upstream_commit"],
+                  "provider_reported_test_dice": metadata["metrics"]["test"]["dice"],
+                  "provider_metrics_reproduced_locally": False,
+                  "training_subject_membership_provided": False,
+                  "local_segmentation_validation_available": False,
+                  "parameters": sum(p.numel() for p in model.parameters())}
+    return model, provenance
+
+
+def watch_detector_probabilities(model: nn.Module, x: np.ndarray, batch_size: int,
+                                 device: torch.device) -> np.ndarray:
+    """Already prepared PPG goes directly to the frozen model; never filter twice."""
+    x = np.asarray(x, np.float32)
+    if (x.ndim != 2 or x.shape[1] != 750 or not len(x) or batch_size <= 0
+            or not np.isfinite(x).all() or x.min() < 0 or x.max() > 1):
+        raise ValueError("Watch detector requires nonempty finite [windows,750] PPG in [0,1]")
+    if model.training or any(p.requires_grad for p in model.parameters()):
+        raise ValueError("Freeze TinyPPG and switch to evaluation mode before HR fitting")
+    probabilities = []
+    with torch.inference_mode():
+        for start in range(0, len(x), batch_size):
+            signal = torch.from_numpy(x[start:start + batch_size])[:, None].to(device)
+            output = model(signal)["seg"]
+            if (output.shape != signal.shape or not torch.isfinite(output).all()
+                    or torch.any((output < 0) | (output > 1))):
+                raise ValueError("TinyPPG must return one aligned artifact probability per PPG sample")
+            probabilities.append(output[:, 0].cpu().numpy())
+    return np.concatenate(probabilities)
 
 
 def segmentation_metrics(mask: np.ndarray, probability: np.ndarray, threshold: float) -> dict:

@@ -3,20 +3,25 @@ package com.researchlogger.phone.recording;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.os.Environment;
+import android.os.PowerManager;
 import android.util.Log;
 
 import com.google.android.gms.tasks.Tasks;
 import com.google.android.gms.wearable.Node;
 import com.google.android.gms.wearable.Wearable;
+import com.researchlogger.phone.live.LiveHeartRateActivity;
+import com.researchlogger.phone.live.LiveMonitor;
 import com.researchlogger.phone.polar.PolarH10Recorder;
 import com.researchlogger.phone.storage.CsvSessionWriter;
 import com.researchlogger.phone.storage.CsvSessionWriter.SessionMetadata;
@@ -24,6 +29,8 @@ import com.researchlogger.phone.storage.PublicSessionExporter;
 import com.researchlogger.phone.storage.SessionAudit;
 import com.researchlogger.phone.wear.WearCommandClient;
 import com.researchlogger.phone.wear.WearProtocol;
+import com.researchlogger.protocol.ProtocolPlan;
+import com.researchlogger.protocol.ProtocolCue;
 
 import org.json.JSONObject;
 
@@ -40,6 +47,7 @@ import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 public final class RecordingForegroundService extends Service implements PolarH10Recorder.Sink {
@@ -52,9 +60,15 @@ public final class RecordingForegroundService extends Service implements PolarH1
     public static final String ACTION_CONNECT_POLAR = "com.researchlogger.CONNECT_POLAR";
     public static final String ACTION_STATE = "com.researchlogger.STATE";
     public static final String EXTRA_LABEL = "label";
+    public static final String ACTION_LIVE_START = "com.researchlogger.LIVE_START";
+    public static final String ACTION_LIVE_STOP = "com.researchlogger.LIVE_STOP";
+    public static final String ACTION_LIVE_MODE = "com.researchlogger.LIVE_MODE";
+    public static final String ACTION_LIVE_STATE = "com.researchlogger.LIVE_STATE";
+    public static final String EXTRA_TINY = "tiny";
 
     private static final int NOTIFICATION_ID = 42;
     private static final String CHANNEL_ID = "recording";
+    private static final String LIVE_CHANNEL = "live_heart_rate";
     private static final String TAG = "ResearchLoggerSession";
     private static volatile RecordingForegroundService liveService;
 
@@ -65,6 +79,9 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     private WearCommandClient wearCommandClient;
     private PolarH10Recorder polarRecorder;
+    private LiveMonitor monitor;
+    private volatile LiveMonitor.State liveState;
+    private volatile boolean destroyed;
     private CsvSessionWriter writer;
     private SessionMetadata metadata;
     private boolean ppgSignalSeen;
@@ -72,6 +89,10 @@ public final class RecordingForegroundService extends Service implements PolarH1
     private boolean stopping;
     private long pendingStopNs;
     private long sessionStartNs;
+    private long protocolStartElapsedMs;
+    private long protocolStoppedElapsedMs;
+    private int lastProtocolStage = -1;
+    private PowerManager.WakeLock protocolWakeLock;
     private long firstPpgNs;
     private long firstImuNs;
     private long firstEcgNs;
@@ -85,10 +106,24 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     private final Runnable stopTimeout = () -> io.execute(() -> finishStop("Watch stop/transfer acknowledgement timed out"));
 
+    private final Runnable liveTicker = new Runnable() {
+        @Override public void run() {
+            if (destroyed || !liveActive()) return;
+            io.execute(() -> {
+                if (monitor == null) return;
+                publishLive(monitor.tick());
+                if (!destroyed) handler.postDelayed(this, 1000L);
+            });
+        }
+    };
+
     private final Runnable stateTicker = new Runnable() {
         @Override
         public void run() {
-            io.execute(RecordingForegroundService.this::broadcastState);
+            io.execute(() -> {
+                advanceProtocol();
+                broadcastState();
+            });
             if (recording) {
                 handler.postDelayed(this, 1000L);
             }
@@ -100,6 +135,28 @@ public final class RecordingForegroundService extends Service implements PolarH1
         if (service != null) {
             service.io.execute(() -> service.handleWearMessage(path, data));
         }
+    }
+
+    public static void receiveLiveMessage(String node, String path, byte[] data) {
+        RecordingForegroundService service = liveService;
+        if (service == null || !service.liveActive()) return;
+        try {
+            service.io.execute(() -> {
+                if (service.monitor != null) service.publishLive(service.monitor.receive(node, path, data));
+            });
+        } catch (RejectedExecutionException ignored) {
+            // The service was stopped while the last packet was in flight.
+        }
+    }
+
+    public static LiveMonitor.State liveState() {
+        RecordingForegroundService service = liveService;
+        return service == null ? null : service.liveState;
+    }
+
+    private boolean liveActive() {
+        LiveMonitor.State state = liveState;
+        return state != null && state.active();
     }
 
     public static void receiveWearFile(Context context, String sessionId, String fileName, long byteCount) {
@@ -158,6 +215,16 @@ public final class RecordingForegroundService extends Service implements PolarH1
         String action = intent == null ? null : intent.getAction();
         if (ACTION_START.equals(action)) {
             io.execute(this::startRecording);
+        } else if (ACTION_LIVE_START.equals(action)) {
+            boolean tiny = intent.getBooleanExtra(EXTRA_TINY, false);
+            io.execute(() -> startLive(tiny));
+        } else if (ACTION_LIVE_STOP.equals(action)) {
+            io.execute(this::stopLive);
+        } else if (ACTION_LIVE_MODE.equals(action)) {
+            boolean tiny = intent.getBooleanExtra(EXTRA_TINY, false);
+            io.execute(() -> {
+                if (monitor != null) publishLive(monitor.setMode(tiny));
+            });
         } else if (ACTION_STOP.equals(action)) {
             io.execute(this::stopRecording);
         } else if (ACTION_EVENT.equals(action)) {
@@ -182,7 +249,7 @@ public final class RecordingForegroundService extends Service implements PolarH1
                 broadcastState();
             });
         }
-        return START_STICKY;
+        return ACTION_LIVE_START.equals(action) || liveActive() ? START_NOT_STICKY : START_STICKY;
     }
 
     @Override
@@ -192,21 +259,37 @@ public final class RecordingForegroundService extends Service implements PolarH1
 
     @Override
     public void onDestroy() {
+        destroyed = true;
         liveService = null;
         handler.removeCallbacks(stateTicker);
+        handler.removeCallbacks(liveTicker);
         handler.removeCallbacks(stopTimeout);
-        io.execute(this::closeActiveObjects);
-        io.shutdownNow();
+        releaseProtocolWakeLock();
+        io.execute(() -> {
+            if (monitor != null) monitor.close();
+            closeActiveObjects();
+        });
+        io.shutdown();
         wearCommandClient.shutdown();
         super.onDestroy();
     }
 
     private void startRecording() {
+        if (liveActive()) {
+            statusText = "Stop live heart rate before recording";
+            // A recording request may arrive via startForegroundService while live already owns it.
+            broadcastState();
+            return;
+        }
         if (recording) {
             return;
         }
         try {
             sessionStartNs = System.currentTimeMillis() * 1_000_000L;
+            protocolStartElapsedMs = SystemClock.elapsedRealtime();
+            protocolStoppedElapsedMs = 0L;
+            lastProtocolStage = -1;
+            lastCuedStage = -1;
             SessionMetadata.sessionStartNs = sessionStartNs;
             String sessionId = CsvSessionWriter.newSessionId();
             writer = new CsvSessionWriter(this, sessionId);
@@ -224,6 +307,10 @@ public final class RecordingForegroundService extends Service implements PolarH1
             statusText = "Recording " + sessionId;
             startForeground(NOTIFICATION_ID, notification(statusText));
             writer.appendEvent(sessionStartNs, "start_recording", "start_recording");
+            protocolWakeLock = getSystemService(PowerManager.class).newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK, "ResearchLogger:ProtocolCues");
+            protocolWakeLock.acquire(31 * 60_000L);
+            advanceProtocol();
 
             JSONObject payload = new JSONObject()
                     .put("session_id", sessionId)
@@ -239,8 +326,62 @@ public final class RecordingForegroundService extends Service implements PolarH1
             warn("Fatal start error: " + clean(e));
             statusText = "Start failed: " + clean(e);
             recording = false;
+            releaseProtocolWakeLock();
             broadcastState();
         }
+    }
+
+    private void startLive(boolean tiny) {
+        if (monitor != null) return;
+        if (recording || stopping) {
+            publishLive(new LiveMonitor.State(false, tiny, "Research recording in progress", 0, Float.NaN, 0));
+            return;
+        }
+        try {
+            Notification notification = liveNotification();
+            if (Build.VERSION.SDK_INT >= 34) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            monitor = new LiveMonitor(this, tiny);
+            publishLive(new LiveMonitor.State(true, tiny, "Connecting to watch", 0, Float.NaN, 0));
+            handler.post(liveTicker);
+        } catch (IllegalStateException | SecurityException e) {
+            Log.w(TAG, "Cannot start live heart rate", e);
+            publishLive(new LiveMonitor.State(false, tiny, "Allow nearby devices and try again", 0, Float.NaN, 0));
+        }
+    }
+
+    private void stopLive() {
+        if (monitor == null) return;
+        boolean tiny = liveState.tiny();
+        monitor.close();
+        monitor = null;
+        handler.removeCallbacks(liveTicker);
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        publishLive(new LiveMonitor.State(false, tiny, "Ready to start", 0, Float.NaN, 0));
+    }
+
+    private void publishLive(LiveMonitor.State state) {
+        if (state.equals(liveState)) return;
+        liveState = state;
+        sendBroadcast(new Intent(ACTION_LIVE_STATE).setPackage(getPackageName()));
+    }
+
+    private Notification liveNotification() {
+        int immutable = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+        PendingIntent open = PendingIntent.getActivity(this, 2,
+                new Intent(this, LiveHeartRateActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), immutable);
+        PendingIntent stop = PendingIntent.getService(this, 3, command(this, ACTION_LIVE_STOP), immutable);
+        return new Notification.Builder(this, LIVE_CHANNEL)
+                .setContentTitle("Live heart rate")
+                .setContentText("Listening for watch PPG")
+                .setSmallIcon(android.R.drawable.ic_media_play)
+                .setContentIntent(open)
+                .addAction(new Notification.Action.Builder(null, "Stop", stop).build())
+                .setOngoing(true)
+                .build();
     }
 
     private void stopRecording() {
@@ -249,6 +390,8 @@ public final class RecordingForegroundService extends Service implements PolarH1
         }
         pendingStopNs = System.currentTimeMillis() * 1_000_000L;
         stopping = true;
+        protocolStoppedElapsedMs = SystemClock.elapsedRealtime() - protocolStartElapsedMs;
+        releaseProtocolWakeLock();
         Log.i(TAG, "Stop requested " + (metadata == null ? "unknown" : metadata.sessionId));
         wearCommandClient.sendControl("stop", metadata == null ? "" : metadata.sessionId);
         polarRecorder.stop();
@@ -334,6 +477,38 @@ public final class RecordingForegroundService extends Service implements PolarH1
         writer.appendEvent(timestampNs, "marker", label);
         statusText = "Event: " + label;
         broadcastState();
+    }
+
+    // Timed annotations only: sensor capture, sample timestamps and export remain unchanged.
+    private void advanceProtocol() {
+        if (!recording || stopping || writer == null) return;
+        int currentStage = ProtocolPlan.stage(protocolElapsedMs());
+        while (lastProtocolStage < currentStage) {
+            int stage = ++lastProtocolStage;
+            long boundaryNs = sessionStartNs + stage * ProtocolPlan.STAGE_MS * 1_000_000L;
+            writer.appendEvent(boundaryNs, stage == ProtocolPlan.COUNT ? "protocol_complete" : "marker",
+                    stage == ProtocolPlan.COUNT ? "PROTOCOL_COMPLETE" : ProtocolPlan.marker(stage));
+        }
+        if (currentStage != lastCuedStage) {
+            lastCuedStage = currentStage;
+            ProtocolCue.vibrate(this);
+            getSystemService(NotificationManager.class).notify(NOTIFICATION_ID,
+                    notification(ProtocolPlan.title(currentStage) + " · " + ProtocolPlan.instruction(currentStage)));
+            if (currentStage == ProtocolPlan.COUNT) releaseProtocolWakeLock();
+        }
+    }
+
+    private int lastCuedStage = -1;
+
+    private long protocolElapsedMs() {
+        if (metadata == null) return 0L;
+        return recording && !stopping ? Math.max(0L, SystemClock.elapsedRealtime() - protocolStartElapsedMs)
+                : protocolStoppedElapsedMs;
+    }
+
+    private void releaseProtocolWakeLock() {
+        if (protocolWakeLock != null && protocolWakeLock.isHeld()) protocolWakeLock.release();
+        protocolWakeLock = null;
     }
 
     private void handleWearMessage(String path, byte[] data) {
@@ -558,6 +733,9 @@ public final class RecordingForegroundService extends Service implements PolarH1
         Intent intent = new Intent(ACTION_STATE);
         intent.setPackage(getPackageName());
         intent.putExtra("recording", recording);
+        intent.putExtra("session_id", metadata == null ? "" : metadata.sessionId);
+        intent.putExtra("protocol_elapsed_ms", protocolElapsedMs());
+        intent.putExtra("protocol_stage", metadata == null ? -1 : ProtocolPlan.stage(protocolElapsedMs()));
         intent.putExtra("stopping", stopping);
         intent.putExtra("status", statusText);
         intent.putExtra("collection_status", collectionStatus());
@@ -600,6 +778,10 @@ public final class RecordingForegroundService extends Service implements PolarH1
         try {
             JSONObject json = new JSONObject();
             json.put("recording", recording);
+            json.put("stopping", stopping);
+            json.put("session_id", metadata == null ? "" : metadata.sessionId);
+            json.put("protocol_elapsed_ms", protocolElapsedMs());
+            json.put("protocol_stage", metadata == null ? -1 : ProtocolPlan.stage(protocolElapsedMs()));
             json.put("status", statusText);
             json.put("collection_status", collectionStatus());
             json.put("watch", liveWatchStatus);
@@ -686,6 +868,8 @@ public final class RecordingForegroundService extends Service implements PolarH1
                     "Research recording",
                     NotificationManager.IMPORTANCE_LOW);
             getSystemService(NotificationManager.class).createNotificationChannel(channel);
+            getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel(
+                    LIVE_CHANNEL, "Live heart rate", NotificationManager.IMPORTANCE_LOW));
         }
     }
 

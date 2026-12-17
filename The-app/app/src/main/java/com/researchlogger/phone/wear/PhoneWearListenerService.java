@@ -25,6 +25,10 @@ import java.nio.file.StandardCopyOption;
 public final class PhoneWearListenerService extends WearableListenerService {
     @Override
     public void onMessageReceived(MessageEvent event) {
+        if (WearProtocol.LIVE_PPG.equals(event.getPath()) || WearProtocol.LIVE_ERROR.equals(event.getPath())) {
+            RecordingForegroundService.receiveLiveMessage(event.getSourceNodeId(), event.getPath(), event.getData());
+            return;
+        }
         if (WearProtocol.PHONE_COMMAND.equals(event.getPath())) {
             dispatchPhoneCommand(new String(event.getData(), StandardCharsets.UTF_8));
             return;

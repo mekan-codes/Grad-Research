@@ -17,7 +17,23 @@ import java.nio.charset.StandardCharsets;
 public final class WatchMessageListenerService extends WearableListenerService {
     @Override
     public void onMessageReceived(MessageEvent event) {
-        if (WearProtocol.START_SESSION.equals(event.getPath())) {
+        if (WearProtocol.LIVE_START.equals(event.getPath()) || WearProtocol.LIVE_STOP.equals(event.getPath())) {
+            boolean starting = WearProtocol.LIVE_START.equals(event.getPath());
+            String session = new String(event.getData(), StandardCharsets.UTF_8);
+            if (!session.matches("[0-9a-f-]{36}")) return;
+            Intent intent = WatchRecordingService.command(this, starting
+                    ? WatchRecordingService.ACTION_LIVE_START : WatchRecordingService.ACTION_LIVE_STOP)
+                    .putExtra(WatchRecordingService.EXTRA_SESSION_ID, session)
+                    .putExtra(WatchRecordingService.EXTRA_PHONE_NODE, event.getSourceNodeId());
+            try {
+                if (starting && !WatchRecordingService.isRunning()) startForegroundService(intent);
+                else startService(intent);
+            } catch (IllegalStateException | SecurityException e) {
+                com.google.android.gms.wearable.Wearable.getMessageClient(this).sendMessage(
+                        event.getSourceNodeId(), WearProtocol.LIVE_ERROR,
+                        (session + "\nOpen Research Logger on the watch").getBytes(StandardCharsets.UTF_8));
+            }
+        } else if (WearProtocol.START_SESSION.equals(event.getPath())) {
             startWatch(new String(event.getData(), StandardCharsets.UTF_8));
         } else if (WearProtocol.STOP_SESSION.equals(event.getPath())) {
             startService(WatchRecordingService.command(this, WatchRecordingService.ACTION_STOP));
@@ -26,10 +42,12 @@ public final class WatchMessageListenerService extends WearableListenerService {
         } else if (WearProtocol.WATCH_FILE_ACK.equals(event.getPath())) {
             acknowledge(new String(event.getData(), StandardCharsets.UTF_8));
         } else if (WearProtocol.PHONE_STATE.equals(event.getPath())) {
+            String state = new String(event.getData(), StandardCharsets.UTF_8);
+            com.researchlogger.wear.ui.ProtocolState.receive(this, state);
             Intent intent = new Intent(WatchRecordingService.ACTION_PHONE_STATE);
             intent.setPackage(getPackageName());
             intent.putExtra(WatchRecordingService.EXTRA_STATE_JSON,
-                    new String(event.getData(), StandardCharsets.UTF_8));
+                    state);
             sendBroadcast(intent);
         }
     }

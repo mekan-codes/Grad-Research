@@ -3,3 +3,4 @@ build/
 app/build/
 wear/build/
 local.properties
+app/src/main/assets/live_hr/

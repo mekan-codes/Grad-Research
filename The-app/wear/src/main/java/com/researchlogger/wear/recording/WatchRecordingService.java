@@ -43,6 +43,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
     public static final String ACTION_START = "com.researchlogger.watch.START";
     public static final String ACTION_STOP = "com.researchlogger.watch.STOP";
     public static final String ACTION_STATUS = "com.researchlogger.watch.STATUS";
+    public static final String ACTION_LIVE_START = "com.researchlogger.watch.LIVE_START";
+    public static final String ACTION_LIVE_STOP = "com.researchlogger.watch.LIVE_STOP";
+    public static final String EXTRA_PHONE_NODE = "phone_node";
     public static final String ACTION_PHONE_STATE = "com.researchlogger.watch.PHONE_STATE";
     public static final String EXTRA_STATE_JSON = "state_json";
     public static final String EXTRA_SESSION_ID = "session_id";
@@ -57,6 +60,8 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private static final int PPG_ZERO_WARNING_SAMPLES = 50;
     private static final int PPG_ZERO_RECONNECT_SAMPLES = 125;
     private static final long PPG_STALL_MS = 30_000L;
+    private static final long LIVE_LEASE_MS = 45_000L;
+    private static volatile WatchRecordingService instance;
 
     private final Object bufferLock = new Object();
     private final StringBuilder ppgRows = new StringBuilder();
@@ -71,7 +76,9 @@ public final class WatchRecordingService extends Service implements SensorEventL
     private HealthTracker ppgTracker;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean recording;
-    private boolean stopping;
+    private volatile boolean stopping;
+    private volatile String liveNode;
+    private volatile long liveLease;
     private String sessionId;
     private long sessionStartEpochNs;
     private long sensorToEpochOffsetNs;
@@ -95,14 +102,25 @@ public final class WatchRecordingService extends Service implements SensorEventL
         return new Intent(context, WatchRecordingService.class).setAction(action);
     }
 
+    public static boolean isRunning() {
+        WatchRecordingService service = instance;
+        return service != null && service.recording;
+    }
+
+    public static boolean isLiveStreaming() {
+        WatchRecordingService service = instance;
+        return service != null && service.recording && service.liveNode != null;
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         phoneClient = new PhoneMessageClient(this);
         sensorManager = getSystemService(SensorManager.class);
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
         createNotificationChannel();
-        executor.scheduleAtFixedRate(this::flushBuffers, 1L, 1L, TimeUnit.SECONDS);
+        executor.scheduleWithFixedDelay(this::flushBuffers, 1L, 1L, TimeUnit.SECONDS);
     }
 
     @Override
@@ -110,12 +128,16 @@ public final class WatchRecordingService extends Service implements SensorEventL
         String action = intent == null ? null : intent.getAction();
         if (ACTION_START.equals(action)) {
             startRecording(intent);
-        } else if (ACTION_STOP.equals(action)) {
+        } else if (ACTION_LIVE_START.equals(action)) {
+            renewLive(intent);
+        } else if (ACTION_LIVE_STOP.equals(action) && matchesLive(intent)) {
+            stopLive();
+        } else if (ACTION_STOP.equals(action) && liveNode == null) {
             stopRecording();
         } else if (ACTION_STATUS.equals(action)) {
             sendStatus("Watch service status");
         }
-        return START_STICKY;
+        return liveNode == null ? START_STICKY : START_NOT_STICKY;
     }
 
     @Override
@@ -125,6 +147,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
 
     @Override
     public void onDestroy() {
+        instance = null;
         if (recording && !stopping) {
             recording = false;
             stopSamsungPpg();
@@ -138,17 +161,19 @@ public final class WatchRecordingService extends Service implements SensorEventL
     }
 
     private void startRecording(Intent intent) {
-        if (recording) {
+        if (recording || stopping) {
             return;
         }
+        boolean live = liveNode != null;
+        sessionId = intent.getStringExtra(EXTRA_SESSION_ID);
         String ppgPermission = Build.VERSION.SDK_INT >= 36
                 ? ADDITIONAL_HEALTH_PERMISSION : Manifest.permission.BODY_SENSORS;
         if (checkSelfPermission(ppgPermission) != PackageManager.PERMISSION_GRANTED) {
             sendError("Watch PPG permission missing: " + ppgPermission
                     + ". Open Research Logger on the watch and grant the sensor permission.");
+            if (live) stopSelf();
             return;
         }
-        sessionId = intent == null ? null : intent.getStringExtra(EXTRA_SESSION_ID);
         if (sessionId == null || sessionId.trim().isEmpty()) {
             sessionId = "session_" + System.currentTimeMillis();
         }
@@ -157,12 +182,14 @@ public final class WatchRecordingService extends Service implements SensorEventL
             sessionStartEpochNs = System.currentTimeMillis() * 1_000_000L;
         }
         sensorToEpochOffsetNs = System.currentTimeMillis() * 1_000_000L - SystemClock.elapsedRealtimeNanos();
-        try {
-            sessionWriter = new WatchSessionWriter(this, sessionId, sessionStartEpochNs);
-            sessionWriter.open();
-        } catch (Exception e) {
-            sendError("Watch durable storage could not start: " + clean(e));
-            return;
+        if (!live) {
+            try {
+                sessionWriter = new WatchSessionWriter(this, sessionId, sessionStartEpochNs);
+                sessionWriter.open();
+            } catch (Exception e) {
+                sendError("Watch durable storage could not start: " + clean(e));
+                return;
+            }
         }
         recording = true;
         stopping = false;
@@ -181,13 +208,64 @@ public final class WatchRecordingService extends Service implements SensorEventL
         lastSamsungReconnectMs = 0L;
         samsungReconnectScheduled = false;
         startElapsedNs = SystemClock.elapsedRealtimeNanos();
-        startForeground(NOTIFICATION_ID, notification("Recording green PPG and accelerometer"));
+        if (live) {
+            try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                    startForeground(NOTIFICATION_ID, notification("Streaming heart-rate signal"),
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH);
+                } else {
+                    startForeground(NOTIFICATION_ID, notification("Streaming heart-rate signal"));
+                }
+            } catch (IllegalStateException | SecurityException e) {
+                recording = false;
+                sendLive(liveNode, WearProtocol.LIVE_ERROR, sessionId, "Open Research Logger on the watch");
+                stopSelf();
+                return;
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification("Recording green PPG and accelerometer"));
+        }
         acquireWakeLock();
-        startAccelerometer();
+        if (!live) startAccelerometer();
         startSamsungGreenPpg();
-        phoneClient.sendStatus(WearProtocol.WATCH_STARTED,
+        if (!live) phoneClient.sendStatus(WearProtocol.WATCH_STARTED,
                 "Watch session started; awaiting PPG batch (about 12 seconds on tested watch)",
                 true, ppgCount, imuCount);
+    }
+
+    private boolean matchesLive(Intent intent) {
+        return liveNode != null && liveNode.equals(intent.getStringExtra(EXTRA_PHONE_NODE))
+                && sessionId.equals(intent.getStringExtra(EXTRA_SESSION_ID));
+    }
+
+    private void renewLive(Intent intent) {
+        long expires = SystemClock.elapsedRealtime() + LIVE_LEASE_MS;
+        if (recording || stopping) {
+            if (matchesLive(intent) && !stopping) liveLease = expires;
+            else sendLive(intent.getStringExtra(EXTRA_PHONE_NODE), WearProtocol.LIVE_ERROR,
+                    intent.getStringExtra(EXTRA_SESSION_ID), "Watch is busy");
+            return;
+        }
+        liveLease = expires;
+        liveNode = intent.getStringExtra(EXTRA_PHONE_NODE);
+        startRecording(intent);
+    }
+
+    private void stopLive() {
+        if (!recording || stopping) return;
+        stopping = true;
+        recording = false;
+        stopSamsungPpg();
+        releaseWakeLock();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    private void sendLive(String node, String path, String session, String body) {
+        if (node == null) return;
+        com.google.android.gms.wearable.Wearable.getMessageClient(this).sendMessage(node, path,
+                (session + "\n" + body).getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .addOnFailureListener(e -> Log.d(TAG, "Live watch message failed", e));
     }
 
     private void stopRecording() {
@@ -386,7 +464,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
 
     private void appendPpg(long elapsedNs, int green) {
         try {
-            elapsedNs = sessionWriter.appendPpg(elapsedNs, green);
+            if (sessionWriter != null) elapsedNs = sessionWriter.appendPpg(elapsedNs, green);
         } catch (Exception e) {
             sendError("Watch PPG storage failed: " + clean(e));
             stopRecording();
@@ -396,7 +474,7 @@ public final class WatchRecordingService extends Service implements SensorEventL
             lastPpgProgressMs = SystemClock.elapsedRealtime();
             ppgRows.append(elapsedNs).append(',').append(green).append('\n');
             ppgCount++;
-            if (ppgCount % 25L == 0L) {
+            if (liveNode == null && ppgCount % 25L == 0L) {
                 flushBuffers();
             }
         }
@@ -468,7 +546,16 @@ public final class WatchRecordingService extends Service implements SensorEventL
             ppgRows.setLength(0);
             imuRows.setLength(0);
         }
-        if (!ppg.isEmpty()) {
+        String node = liveNode;
+        if (node != null) {
+            if (SystemClock.elapsedRealtime() >= liveLease) {
+                mainHandler.post(() -> {
+                    if (SystemClock.elapsedRealtime() >= liveLease) stopLive();
+                });
+                return;
+            }
+            if (recording && !ppg.isEmpty()) sendLive(node, WearProtocol.LIVE_PPG, sessionId, ppg);
+        } else if (!ppg.isEmpty()) {
             phoneClient.send(WearProtocol.WATCH_PPG_BATCH, ppg);
         }
         if (!imu.isEmpty()) {
@@ -532,12 +619,14 @@ public final class WatchRecordingService extends Service implements SensorEventL
     }
 
     private void sendStatus(String message) {
-        phoneClient.sendStatus(WearProtocol.WATCH_STATUS, message, recording, ppgCount, imuCount);
+        if (liveNode == null) phoneClient.sendStatus(WearProtocol.WATCH_STATUS, message, recording, ppgCount, imuCount);
     }
 
     private void sendError(String message) {
         Log.e(TAG, message);
-        phoneClient.send(WearProtocol.WATCH_ERROR, message);
+        if (liveNode != null) sendLive(liveNode, WearProtocol.LIVE_ERROR, sessionId,
+                message.startsWith("Watch PPG permission missing") ? "Allow sensor access on watch" : "Waiting for watch sensor");
+        else phoneClient.send(WearProtocol.WATCH_ERROR, message);
     }
 
     private void acquireWakeLock() {

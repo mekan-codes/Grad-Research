@@ -14,7 +14,15 @@ from .data import WINDOW_SECONDS, preprocess_window
 WATCH_FS = 25
 ECG_FS = 130
 REQUIRED_FILES = ("metadata.json", "watch_ppg.csv", "watch_imu.csv",
-                  "polar_ecg.csv", "events.csv")
+                  "polar_ecg.csv")
+
+
+def read_events(session: Path) -> pd.DataFrame:
+    """Activity annotations are optional context, never HR supervision."""
+    try:
+        return pd.read_csv(session / "events.csv")
+    except (FileNotFoundError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        return pd.DataFrame(columns=["timestamp_ns", "event_type", "event_value"])
 
 
 def stream(path: Path, value_columns: tuple[str, ...]) -> tuple[np.ndarray, np.ndarray]:
@@ -83,16 +91,18 @@ def audit_session(session: Path) -> dict:
                            max(signal_t[0], imu_t[0], ecg_t[0])) / 1e9)
     if overlap < WINDOW_SECONDS:
         reasons.append("Less than one 30-second interval overlaps across all streams")
-    events = pd.read_csv(session / "events.csv")
+    events = read_events(session)
     event_column = "event_type" if "event_type" in events else "event"
-    if events.empty or event_column not in events or not events[event_column].astype(str).str.contains(
-            "activity|marker|rest|walk|reading|typing|standing|recovery", case=False).any():
-        reasons.append("No activity marker")
+    activity_markers_present = bool(not events.empty and event_column in events
+        and events[event_column].astype(str).str.contains(
+            "activity|marker|rest|walk|reading|typing|standing|recovery", case=False).any())
     return {"session": session.name, "ready": not reasons, "reasons": reasons,
             "streams": streams, "ppg_raw_samples": len(ppg_t),
             "ppg_nonzero_fraction": ppg_nonzero_fraction,
             "overlap_s": overlap,
-            "event_count": len(events)}
+            "event_count": len(events), "activity_markers_present": activity_markers_present,
+            "warnings": [] if activity_markers_present else [
+                "No usable activity markers; HR preparation is allowed and activity remains UNKNOWN"]}
 
 
 def detect_r_peaks(timestamps: np.ndarray, ecg_uv: np.ndarray) -> tuple[np.ndarray, dict]:
@@ -151,7 +161,7 @@ def prepare_session(session: Path, subject_id: str, output: Path) -> dict:
         raise ValueError(f"Session failed data gate: {audit['reasons']}")
     ppg_t, ppg = stream(session / "watch_ppg.csv", ("ppg_green",))
     ecg_t, ecg = stream(session / "polar_ecg.csv", ("ecg_uv",))
-    events = pd.read_csv(session / "events.csv")
+    events = read_events(session)
     peaks, peak_report = detect_r_peaks(ecg_t, ecg[:, 0])
     starts = np.arange(max(ppg_t[0], ecg_t[0]),
                        min(ppg_t[-1], ecg_t[-1]) - WINDOW_SECONDS*1_000_000_000 + 1,

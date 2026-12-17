@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+plots = ["matplotlib>=3.8"]
 
 [tool.setuptools]
 packages = ["hr_research"]

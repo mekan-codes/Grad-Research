@@ -57,6 +57,7 @@ def parser() -> argparse.ArgumentParser:
                      help="S1-S15 artifact masks and annotation_manifest.json with source/review provenance")
     run.add_argument("--tinyppg-model-file", type=Path, help="Separately attributed author TinyPPG model.py")
     run.add_argument("--artifact-epochs", type=int, default=30)
+    run.add_argument("--artifact-lr", type=float, default=1e-3)
     run.add_argument("--artifact-batch-size", type=int, default=16)
     run.add_argument("--min-validation-coverage", type=float, default=0.5,
                      help="Predeclared acceptance constraint; justify it before confirmatory runs")
@@ -181,6 +182,8 @@ def macro_metrics(rows: list[dict], key: str) -> dict:
 
 def run_fold(test_subject: str, args, device: torch.device) -> dict:
     train_subjects, val_subject = holdout_split(test_subject)
+    print(f"[{test_subject}] validation subject: {val_subject}; "
+          f"training subjects: {','.join(train_subjects)}", flush=True)
     fold = args.output / f"fold_{test_subject}"
     fold.mkdir(parents=True, exist_ok=False)
     x_train, y_train = combine(args.cache, train_subjects, args.fs)
@@ -198,9 +201,10 @@ def run_fold(test_subject: str, args, device: torch.device) -> dict:
     if args.experiment == "framework":
         # All detector fitting/calibration precedes HR fitting. Held-out data is not used here.
         detector_path = fold / "artifact_best.pt"
+        print(f"[{test_subject}] Stage 1: train TinyPPG", flush=True)
         train_detector(args.artifact_annotations, train_subjects, val_subject, detector_path,
                        args.artifact_epochs, args.artifact_batch_size, device, args.seed,
-                       args.tinyppg_model_file)
+                       args.tinyppg_model_file, getattr(args, "artifact_lr", 1e-3))
         detector = load_detector(detector_path, test_subject, device, args.tinyppg_model_file)
         annotated_val, masks_val = load_annotations(args.artifact_annotations, [val_subject])
         annotation_probabilities = detector_probabilities(detector, annotated_val, device, args.batch_size)
@@ -210,6 +214,8 @@ def run_fold(test_subject: str, args, device: torch.device) -> dict:
         calibration["scope"] = "reviewed annotated validation windows; HR validation uses eligible accepted windows"
         write_json(fold / "artifact_calibration.json", calibration)
         selected = calibration["selected"]
+        print(f"[{test_subject}] Validation selected threshold={selected['threshold']}, "
+              f"minimum clean duration={selected['min_clean_seconds']} seconds", flush=True)
         train_probabilities = detector_probabilities(detector, x_train, device, args.batch_size)
         train_input, train_indices, _ = accepted_crops(x_train, train_probabilities,
                                                      selected["threshold"], selected["min_clean_seconds"], args.fs)
@@ -220,9 +226,11 @@ def run_fold(test_subject: str, args, device: torch.device) -> dict:
                            "detector_frozen_before_hr": all(not p.requires_grad for p in detector.parameters())})
         if not provenance["detector_frozen_before_hr"]:
             raise ValueError("TinyPPG must be frozen before HR training")
-    model, history = fit_hr(train_input, train_target, val_input, val_target, args, device,
-                            fold / "hr_best.pt", provenance=provenance)
-    write_json(fold / "hr_history.json", history)
+    print(f"[{test_subject}] Stage 2: train HR; {len(train_input)} training windows/crops, "
+          f"{len(val_input)} validation windows/crops", flush=True)
+    model, _ = fit_hr(train_input, train_target, val_input, val_target, args, device,
+                      fold / "hr_best.pt", provenance=provenance,
+                      history_path=fold / "hr_history.json")
     # Warm up, then time completed device work; timing includes batch collation/transfers.
     predict(model, x_test[:min(len(x_test), args.batch_size)], args.batch_size, device)
     if device.type == "cuda":
